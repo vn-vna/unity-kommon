@@ -3,7 +3,7 @@ using System.IO;
 using System.Reflection;
 using UnityEngine;
 
-namespace Com.Hapiga.Scheherazade.Common.Singleton
+namespace Com.Scheherazade.Common.Singleton
 {
     public enum ScriptableLoadSource
     {
@@ -39,8 +39,12 @@ namespace Com.Hapiga.Scheherazade.Common.Singleton
             {
                 if (_cachedConfig == null)
                 {
+#if PLA_CREATIVE_BUILD && UNITY_LUNA
+                    _cachedConfig = GlobalReferenceHelper.GetCreativeAttribute<SingletonScriptableConfigAttribute>(typeof(T), true);
+#else
                     _cachedConfig = typeof(T)
                         .GetCustomAttribute<SingletonScriptableConfigAttribute>();
+#endif
                 }
 
                 return _cachedConfig;
@@ -51,19 +55,21 @@ namespace Com.Hapiga.Scheherazade.Common.Singleton
         {
             get
             {
+                if (_instance != null)
+                {
+                    return _instance;
+                }
+
+                SingletonScriptableConfigAttribute config = Config;
+
+                if (config != null)
+                {
+                    _instance = LoadByConfig(config);
+                }
+
                 if (_instance == null)
                 {
-                    SingletonScriptableConfigAttribute config = Config;
-
-                    if (config != null)
-                    {
-                        _instance = LoadByConfig(config);
-                    }
-
-                    if (_instance == null)
-                    {
-                        _instance = LoadFallback();
-                    }
+                    _instance = LoadFallback();
                 }
 
                 return _instance;
