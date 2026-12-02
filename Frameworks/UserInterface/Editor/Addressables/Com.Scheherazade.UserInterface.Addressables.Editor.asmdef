@@ -1,0 +1,8 @@
+{
+  "name": "Com.Scheherazade.UserInterface.Addressables.Editor",
+  "rootNamespace": "Com.Scheherazade.Common.UserInterface.Hosting.Editor",
+  "references": ["Com.Scheherazade.UserInterface.Hosting", "Com.Scheherazade.UserInterface.Addressables", "Unity.Addressables", "Unity.Addressables.Editor", "Unity.ResourceManager"],
+  "includePlatforms": ["Editor"],
+  "autoReferenced": true,
+  "defineConstraints": ["!SCHEHERAZADE_DISABLE_USER_INTERFACE"]
+}

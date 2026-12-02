@@ -1,0 +1,8 @@
+{
+  "name": "Com.Scheherazade.UserInterface.Hosting.Editor",
+  "rootNamespace": "Com.Scheherazade.Common.UserInterface.Hosting.Editor",
+  "references": ["Com.Scheherazade.UserInterface.Hosting"],
+  "includePlatforms": ["Editor"],
+  "autoReferenced": true,
+  "defineConstraints": ["!SCHEHERAZADE_DISABLE_USER_INTERFACE"]
+}

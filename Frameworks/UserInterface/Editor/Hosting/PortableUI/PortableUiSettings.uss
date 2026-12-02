@@ -1,0 +1,233 @@
+.portable-ui-root {
+    flex-grow: 1;
+    min-height: 0;
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+}
+.portable-ui-root .portable-label {
+    white-space: normal;
+    flex-shrink: 0;
+}
+.portable-ui-root .portable-muted {
+    margin-top: 4px;
+    margin-bottom: 8px;
+}
+.portable-ui-root .portable-mono {
+    font-size: 11px;
+    margin-top: 3px;
+    margin-bottom: 3px;
+}
+.portable-ui-root .portable-action {
+    margin-left: 0;
+    margin-right: 4px;
+    white-space: normal;
+}
+.portable-ui-root .portable-action.danger {
+    margin-top: 8px;
+}
+.portable-ui-root .portable-title {
+    font-size: 14px;
+    -unity-font-style: bold;
+    flex-grow: 1;
+}
+.portable-ui-root .portable-card-title {
+    font-size: 12px;
+    -unity-font-style: bold;
+    margin-bottom: 6px;
+    min-width: 0;
+}
+.portable-ui-root .portable-row > .portable-card-title {
+    flex-grow: 1;
+}
+.portable-ui-root .portable-card {
+    flex-direction: column;
+    align-items: stretch;
+    flex-shrink: 0;
+    min-width: 0;
+    margin-left: 0;
+    margin-right: 0;
+    margin-top: 0;
+    margin-bottom: 8px;
+    padding-left: 10px;
+    padding-right: 10px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    border-radius: 0;
+}
+.portable-ui-root .portable-badge {
+    font-size: 11px;
+    margin-left: 8px;
+    align-self: center;
+}
+.portable-ui-root .portable-card-grid {
+    align-items: stretch;
+    margin-bottom: 0;
+}
+.portable-ui-root .portable-build-card {
+    flex-basis: 300px;
+    flex-grow: 1;
+    flex-shrink: 1;
+    margin-right: 8px;
+    max-width: 100%;
+}
+.portable-ui-root #portableHeader .portable-row {
+    margin-bottom: 2px;
+}
+.portable-ui-root .portable-foldout-card > .unity-foldout__toggle {
+    -unity-font-style: bold;
+}
+.portable-ui-root .portable-foldout-card > .unity-foldout__content {
+    margin-left: 0;
+}
+.portable-ui-root .portable-row {
+    flex-direction: row;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+    margin-bottom: 6px;
+}
+.portable-ui-root #portableTabs {
+    flex-wrap: wrap;
+    height: auto;
+    flex-shrink: 0;
+    margin-bottom: 6px;
+}
+.portable-ui-root #portableTabs .unity-toolbar-toggle {
+    margin-top: 0;
+    margin-bottom: 0;
+}
+.portable-ui-root .portable-body {
+    flex-grow: 1;
+    min-height: 0;
+}
+.portable-ui-root .portable-split {
+    flex-grow: 1;
+    flex-shrink: 1;
+    flex-wrap: nowrap;
+    min-height: 0;
+}
+.portable-ui-root .portable-browser {
+    width: 248px;
+    min-width: 0;
+    min-height: 0;
+    flex-shrink: 0;
+    margin-right: 10px;
+    margin-bottom: 0;
+}
+.portable-ui-root .portable-package-list {
+    flex-grow: 1;
+    min-height: 100px;
+    margin-bottom: 8px;
+}
+.portable-ui-root .portable-browser-empty .portable-package-list {
+    flex-grow: 0;
+    min-height: 74px;
+    max-height: 110px;
+}
+.portable-ui-root #portableSearch {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    flex-shrink: 1;
+    margin-left: 0;
+    margin-right: 0;
+}
+.portable-ui-root #portableSearch .unity-base-field {
+    min-width: 0;
+    flex-shrink: 1;
+    margin-top: 0;
+    margin-bottom: 0;
+}
+.portable-ui-root #portableSearch .unity-base-field__input {
+    min-width: 0;
+}
+.portable-ui-root .portable-stacked-field {
+    flex-direction: column;
+    align-items: stretch;
+}
+.portable-ui-root .portable-stacked-field > .unity-base-field__label {
+    min-width: 0;
+    margin-right: 0;
+    margin-bottom: 3px;
+}
+.portable-ui-root .portable-stacked-field > .unity-base-field__input {
+    min-height: 22px;
+}
+.portable-ui-root .unity-object-field-display__label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex-shrink: 1;
+}
+.portable-ui-root .unity-help-box__label {
+    white-space: normal;
+}
+.portable-ui-root .portable-package-list .unity-label {
+    align-self: stretch;
+    white-space: normal;
+    -unity-text-align: middle-left;
+    padding-left: 4px;
+}
+.portable-ui-root .portable-details {
+    flex-grow: 1;
+    min-height: 0;
+    min-width: 0;
+    padding-left: 0;
+}
+.portable-ui-root .portable-body > ScrollView {
+    flex-grow: 1;
+    min-height: 0;
+}
+.portable-ui-root .unity-base-field {
+    margin-top: 4px;
+    margin-bottom: 4px;
+}
+.portable-ui-root .unity-base-field__label {
+    min-width: 112px;
+}
+.portable-ui-root #portableFooter {
+    padding-top: 8px;
+    margin-bottom: 0;
+}
+.portable-ui-root .portable-grow {
+    flex-grow: 1;
+    flex-basis: 220px;
+}
+.portable-ui-root #portableState {
+    padding-left: 6px;
+}
+.portable-ui-root.portable-dirty #portableState {
+    -unity-font-style: bold;
+}
+.portable-ui-root.portable-narrow .portable-split {
+    flex-direction: column;
+}
+.portable-ui-root.portable-narrow .portable-browser {
+    width: auto;
+    max-height: 250px;
+    padding-bottom: 8px;
+    margin-right: 0;
+    margin-bottom: 8px;
+}
+.portable-ui-root.portable-narrow .portable-details {
+    padding-left: 0;
+}
+.portable-ui-root.portable-narrow .portable-build-card {
+    flex-basis: auto;
+    width: 100%;
+    margin-right: 0;
+}
+.portable-ui-root .portable-diagnostic-heading {
+    -unity-font-style: bold;
+    padding-bottom: 6px;
+}
+.portable-ui-root .portable-diagnostic-row {
+    padding-top: 6px;
+    padding-bottom: 6px;
+}
+.portable-ui-root .portable-diagnostic-check {
+    flex-basis: 220px;
+    padding-right: 8px;
+}

@@ -1,0 +1,7 @@
+{
+  "name": "Com.Scheherazade.UserInterface.Addressables",
+  "rootNamespace": "Com.Scheherazade.Common.UserInterface.Hosting",
+  "references": ["Com.Scheherazade.UserInterface.Hosting", "Unity.Addressables", "Unity.ResourceManager"],
+  "autoReferenced": true,
+  "defineConstraints": ["!SCHEHERAZADE_DISABLE_USER_INTERFACE"]
+}
