@@ -44,14 +44,23 @@ public final class HapticEngine {
         return v != null && v.hasVibrator();
     }
 
+    public static boolean hasAmplitudeControl(Context context) {
+        Vibrator v = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+        return v != null && Build.VERSION.SDK_INT >= 26 && v.hasAmplitudeControl();
+    }
+
     public static void cue(Context context, int durationMs, int amplitude, int waveformType) {
         Vibrator v = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
         if (v == null) return;
 
         int clamped = clamp(amplitude, 0, 255);
+        if (clamped == 0) return;
+        // On fixed-amplitude hardware, vary pulse length rather than pretend
+        // amplitude control exists. All nonzero strengths remain real pulses.
+        if (!hasAmplitudeControl(context)) durationMs = Math.max(1, durationMs * clamped / 255);
 
         if (Build.VERSION.SDK_INT >= 26) {
-            v.vibrate(VibrationEffect.createOneShot(durationMs, clamped));
+            v.vibrate(VibrationEffect.createOneShot(durationMs, hasAmplitudeControl(context) ? clamped : VibrationEffect.DEFAULT_AMPLITUDE));
         } else {
             v.vibrate(durationMs);
         }
@@ -67,9 +76,11 @@ public final class HapticEngine {
         }
 
         int clamped = clamp(amplitude, 0, 255);
+        if (clamped == 0) return;
+        if (!hasAmplitudeControl(context)) durationMs = Math.max(1, durationMs * clamped / 255);
 
         if (Build.VERSION.SDK_INT >= 26) {
-            v.vibrate(VibrationEffect.createOneShot(durationMs, clamped));
+            v.vibrate(VibrationEffect.createOneShot(durationMs, hasAmplitudeControl(context) ? clamped : VibrationEffect.DEFAULT_AMPLITUDE));
         } else {
             v.vibrate(durationMs);
         }
@@ -82,13 +93,15 @@ public final class HapticEngine {
         if (existing == null) return;
 
         int clamped = clamp(amplitude, 0, 255);
+        if (clamped == 0) { endContinuous(tokenId); return; }
+        if (!hasAmplitudeControl(context)) durationMs = Math.max(1, durationMs * clamped / 255);
         existing.amplitude = clamped;
 
         // Android has no true "retune" for a running one-shot; re-issue with the
         // new amplitude so the driver feels responsive.
         existing.vibrator.cancel();
         if (Build.VERSION.SDK_INT >= 26) {
-            existing.vibrator.vibrate(VibrationEffect.createOneShot(durationMs, clamped));
+            existing.vibrator.vibrate(VibrationEffect.createOneShot(durationMs, hasAmplitudeControl(context) ? clamped : VibrationEffect.DEFAULT_AMPLITUDE));
         } else {
             existing.vibrator.vibrate(durationMs);
         }

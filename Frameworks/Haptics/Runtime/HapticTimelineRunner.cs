@@ -152,12 +152,19 @@ namespace Com.Scheherazade.Common.Haptics
             int index = 0;
             int count = slot.KeyframeCount;
             HapticKeyframe[] keyframes = slot.WorkingKeyframes;
+            bool skipLate = slot.Rhythm.SkipLateDiscreteKeys && !slot.Rhythm.Loop;
+            for (int i = 0; skipLate && i < count; i++)
+                skipLate = keyframes[i].Waveform != HapticWaveformType.VibrationBurst;
+            // Start at the actual origin, even when this frame's delta exceeds
+            // the entire opening pulse. Legacy timelines keep their old clock.
+            bool firstTick = true;
 
             while (index < count)
             {
                 if (!slot.Paused)
                 {
-                    elapsed += Time.deltaTime;
+                    if (!skipLate || !firstTick) elapsed += Time.deltaTime;
+                    firstTick = false;
 
                     if (slot.HasContinuous && elapsed >= slot.ContinuousEndTime)
                     {
@@ -165,11 +172,17 @@ namespace Com.Scheherazade.Common.Haptics
                         slot.HasContinuous = false;
                     }
 
+                    int newestEligible = -1;
                     while (index < count && elapsed >= keyframes[index].TimeSeconds)
                     {
-                        FireKeyframe(slot, keyframes[index]);
+                        if (!skipLate)
+                            FireKeyframe(slot, keyframes[index]);
+                        else if (elapsed < keyframes[index].DurationEnd)
+                            newestEligible = index;
                         index++;
                     }
+                    if (newestEligible >= 0)
+                        FireKeyframe(slot, keyframes[newestEligible]);
 
                     if (index >= count && slot.Rhythm.Loop)
                     {
@@ -201,7 +214,9 @@ namespace Com.Scheherazade.Common.Haptics
 
                 if (slot.Provider != null)
                 {
-                    slot.Provider.BeginContinuous(keyframe, out int token);
+                    var scaled = new HapticKeyframe(keyframe.TimeSeconds, keyframe.DurationSeconds,
+                        Mathf.Clamp01(keyframe.Intensity * slot.IntensityScale), keyframe.Frequency, keyframe.Waveform);
+                    slot.Provider.BeginContinuous(scaled, out int token);
                     slot.ContinuousToken = token;
                     slot.ContinuousEndTime = keyframe.DurationEnd;
                     slot.HasContinuous = true;

@@ -7,8 +7,8 @@ namespace Com.Scheherazade.Common.Haptics
     /// Android provider — native VibrationEffect API ladder with
     /// Handheld.Vibrate fallback. Calls
     /// <c>com.scheherazade.android.HapticEngine</c> (mirrors the
-    /// NativeDialogue pattern). Requires the VIBRATE permission in
-    /// Assets/Plugins/Android/AndroidManifest.xml.
+    /// NativeDialogue pattern). Requires VIBRATE in the merged Android manifest;
+    /// contribute it through a permission-only .androidlib, not a main manifest override.
     /// </summary>
     [CreateAssetMenu(menuName = "Scheherazade/Haptics/Android Haptic Provider")]
     public class AndroidHapticProvider : ScriptableObject, IHapticProvider
@@ -25,7 +25,7 @@ namespace Com.Scheherazade.Common.Haptics
         #region Serialized Fields
 
         [Tooltip("Fall back to Handheld.Vibrate when the native path fails.")]
-        [SerializeField] private bool _useHandheldFallback = true;
+        [SerializeField] private bool _useHandheldFallback = false;
 
         #endregion
 
@@ -45,7 +45,9 @@ namespace Com.Scheherazade.Common.Haptics
 
         #region Public Methods
 
-        public bool SupportsWaveform(HapticWaveformType type) => true;
+        // Native bridge renders timed vibration, not semantic impact waveforms.
+        public bool SupportsWaveform(HapticWaveformType type) => _isAvailable
+            && (type == HapticWaveformType.VibrationBurst || type == HapticWaveformType.VibrationPulse);
 
         public void Initialize()
         {
@@ -89,6 +91,7 @@ namespace Com.Scheherazade.Common.Haptics
                 keyframe.DurationSeconds * 1000f));
             int amplitude = Mathf.RoundToInt(
                 Mathf.Clamp01(keyframe.Intensity * intensityScale) * MaxAmplitude);
+            if (amplitude <= 0) return;
 
             try
             {
@@ -105,12 +108,8 @@ namespace Com.Scheherazade.Common.Haptics
             }
             catch (System.Exception ex)
             {
-                if (_useHandheldFallback)
-                {
-                    Handheld.Vibrate();
-                }
                 QuickLog.Warning<AndroidHapticProvider>(
-                    "Native cue failed ({0}); fell back to Handheld.Vibrate.", ex.Message);
+                    "Native cue failed ({0}); no unscaled fallback was emitted.", ex.Message);
             }
 #else
             QuickLog.Debug<AndroidHapticProvider>(

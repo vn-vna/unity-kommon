@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Xml;
 using Com.Scheherazade.Common.Logging;
 using UnityEditor;
 using UnityEngine;
@@ -23,6 +24,15 @@ namespace Com.Scheherazade.Common.Haptics.Editor
 
         private const string VibratePermission =
             "android.permission.VIBRATE";
+
+        private const string AndroidNamespace = "http://schemas.android.com/apk/res/android";
+        private const string ExistingPermissionLibrary =
+            "Assets/Plugins/Android/SandHapticsPermissions.androidlib";
+        private const string DefaultPermissionLibrary =
+            "Assets/Plugins/Android/ScheherazadeHapticsPermissions.androidlib";
+
+        private static string PermissionLibraryPath =>
+            Directory.Exists(ExistingPermissionLibrary) ? ExistingPermissionLibrary : DefaultPermissionLibrary;
 
         private const string TabPrefKey =
             "HapticSettingsProvider_SelectedTab";
@@ -104,7 +114,7 @@ namespace Com.Scheherazade.Common.Haptics.Editor
         public static SettingsProvider CreateSettingsProvider()
         {
             return new HapticSettingsProvider(
-                "Project/Frameworks/Haptics",
+                "Project/Framework/Haptics",
                 SettingsScope.Project,
                 new[] { "haptic", "haptics", "vibration", "vibrate", "tactile", "rumble", "feedback" }
             );
@@ -257,13 +267,16 @@ namespace Com.Scheherazade.Common.Haptics.Editor
 
         private void DrawVibratePermissionBox()
         {
-            bool hasPermission = ManifestHasVibratePermission();
+            bool hasPermission = TryGetVibratePermissionSource(out string source, out string problem);
+
+            if (problem != null)
+                EditorGUILayout.HelpBox(problem, MessageType.Error);
 
             if (hasPermission)
             {
                 EditorGUILayout.HelpBox(
-                    "Android VIBRATE permission is present "
-                    + "(Assets/Plugins/Android/AndroidManifest.xml).",
+                    "Android VIBRATE declaration is present in " + source
+                    + ". Verify the merged APK after building.",
                     MessageType.Info);
 
                 GUI.backgroundColor = ActiveGreen;
@@ -292,7 +305,7 @@ namespace Com.Scheherazade.Common.Haptics.Editor
                 }
 
                 EditorGUILayout.LabelField(
-                    "creates/injects " + AndroidManifestPath + " (idempotent)",
+                    "adds a permission-only library: " + PermissionLibraryPath,
                     EditorStyles.miniLabel);
             }
             EditorGUILayout.Space();
@@ -1066,93 +1079,123 @@ namespace Com.Scheherazade.Common.Haptics.Editor
 
         #region Android Manifest Helpers
 
-        private static bool ManifestHasVibratePermission()
+        private static XmlDocument ReadManifest(string path)
         {
-            if (!File.Exists(AndroidManifestPath)) return false;
+            var document = new XmlDocument { XmlResolver = null };
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
+            using (var reader = XmlReader.Create(path, settings))
+                document.Load(reader);
+            if (document.DocumentElement == null
+                || document.DocumentElement.Name != "manifest"
+                || document.DocumentElement.NamespaceURI != "")
+                throw new InvalidDataException("Expected an unnamespaced <manifest> root.");
+            return document;
+        }
 
+        private static bool HasVibratePermission(XmlDocument document)
+        {
+            foreach (XmlNode child in document.DocumentElement.ChildNodes)
+            {
+                if (child is XmlElement element && element.Name == "uses-permission"
+                    && element.NamespaceURI == ""
+                    && element.GetAttribute("name", AndroidNamespace) == VibratePermission
+                    && !element.HasAttribute("maxSdkVersion", AndroidNamespace))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool TryGetVibratePermissionSource(out string source, out string problem)
+        {
+            source = null;
+            problem = null;
             try
             {
-                string text = File.ReadAllText(AndroidManifestPath);
-                return text.Contains(VibratePermission);
+                // Never hide a broken main override behind a healthy additive permission.
+                if (File.Exists(AndroidManifestPath))
+                {
+                    XmlDocument main = ReadManifest(AndroidManifestPath);
+                    var namespaces = new XmlNamespaceManager(main.NameTable);
+                    namespaces.AddNamespace("android", AndroidNamespace);
+                    if (main.SelectSingleNode(
+                            "/manifest/application/*[self::activity or self::activity-alias]/intent-filter"
+                            + "[action[@android:name='android.intent.action.MAIN']]"
+                            + "[category[@android:name='android.intent.category.LAUNCHER']]", namespaces) == null)
+                        throw new InvalidDataException(AndroidManifestPath
+                            + " has no MAIN/LAUNCHER entry. Restore a valid Unity main manifest or "
+                            + "back up and remove the unintended override before adding permissions.");
+                    if (HasVibratePermission(main)) source = AndroidManifestPath;
+                }
+
+                string libraryManifest = PermissionLibraryPath + "/AndroidManifest.xml";
+                if (File.Exists(libraryManifest))
+                {
+                    XmlDocument library = ReadManifest(libraryManifest);
+                    if (HasVibratePermission(library)) source = libraryManifest;
+                    else if (source == null)
+                        problem = libraryManifest + " has no unrestricted VIBRATE declaration. "
+                            + "It will not be overwritten; review or restore this library manually.";
+                }
+                else if (Directory.Exists(PermissionLibraryPath) && source == null)
+                    problem = PermissionLibraryPath + " exists without a manifest. "
+                        + "Review or restore this library manually; no files will be overwritten.";
+                return source != null;
             }
             catch (Exception ex)
             {
-                QuickLog.Error<HapticSettingsProvider>(
-                    "Failed to read AndroidManifest.xml: {0}", ex.Message);
+                source = null;
+                problem = "Cannot safely configure VIBRATE: " + ex.Message;
                 return false;
             }
         }
 
         private static void AddVibratePermissionToManifest()
         {
-            string folder = Path.GetDirectoryName(AndroidManifestPath);
-            if (!string.IsNullOrEmpty(folder) && !Directory.Exists(folder))
-            {
-                Directory.CreateDirectory(folder);
-            }
-
-            const string usesPermission =
-                "<uses-permission android:name=\"android.permission.VIBRATE\"/>";
-
             try
             {
-                if (!File.Exists(AndroidManifestPath))
-                {
-                    CreateManifestWithPermission(usesPermission);
-                    return;
-                }
-
-                string text = File.ReadAllText(AndroidManifestPath);
-                if (text.Contains(VibratePermission))
+                bool present = TryGetVibratePermissionSource(out string source, out string problem);
+                if (problem != null)
+                    throw new InvalidDataException(problem);
+                if (present)
                 {
                     QuickLog.Info<HapticSettingsProvider>(
-                        "VIBRATE permission already present in AndroidManifest.xml.");
+                        "VIBRATE declaration already present in '{0}'; no files changed.", source);
                     return;
                 }
 
-                int manifestIdx = text.IndexOf("<manifest", StringComparison.Ordinal);
-                if (manifestIdx < 0)
-                {
-                    QuickLog.Error<HapticSettingsProvider>(
-                        "AndroidManifest.xml has no <manifest> tag; cannot inject permission.");
-                    return;
-                }
-
-                int insertIdx = text.IndexOf('>', manifestIdx);
-                if (insertIdx < 0)
-                {
-                    QuickLog.Error<HapticSettingsProvider>(
-                        "AndroidManifest.xml <manifest> tag is malformed.");
-                    return;
-                }
-
-                insertIdx++;
-                text = text.Insert(insertIdx, "\n    " + usesPermission);
-                File.WriteAllText(AndroidManifestPath, text);
-
+                string folder = PermissionLibraryPath;
+                if (Directory.Exists(folder) || File.Exists(folder))
+                    throw new IOException("Library target already exists: " + folder
+                        + ". Review it manually; existing files are never overwritten.");
+                Directory.CreateDirectory(folder);
+                // Match Unity's existing Firebase Android-library layout; no main manifest override.
+                WriteNewFile(folder + "/project.properties", "target=android-9\nandroid.library=true\n");
+                WriteNewFile(folder + "/AndroidManifest.xml",
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                    + "<manifest xmlns:android=\"" + AndroidNamespace
+                    + "\" package=\"com.scheherazade.haptics.permissions\">\n"
+                    + "  <uses-permission android:name=\"" + VibratePermission + "\" />\n"
+                    + "</manifest>\n");
                 AssetDatabase.Refresh();
                 QuickLog.Info<HapticSettingsProvider>(
-                    "Injected VIBRATE permission into '{0}'.", AndroidManifestPath);
+                    "Created additive VIBRATE library '{0}'. Main/launcher manifests were not changed.", folder);
             }
             catch (Exception ex)
             {
                 QuickLog.Error<HapticSettingsProvider>(
-                    "Failed to add VIBRATE permission: {0}", ex.Message);
+                    "Failed to add VIBRATE permission: {0}. Review '{1}' for partial files "
+                    + "before retrying; no existing files were overwritten.", ex.Message, PermissionLibraryPath);
+                EditorUtility.DisplayDialog("VIBRATE permission not added",
+                    ex.Message + "\n\nNo existing files were overwritten. Review "
+                    + PermissionLibraryPath + " for partial files before retrying.", "OK");
             }
         }
 
-        private static void CreateManifestWithPermission(string usesPermission)
+        private static void WriteNewFile(string path, string content)
         {
-            string content =
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-                + "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
-                + "    " + usesPermission + "\n"
-                + "</manifest>\n";
-
-            File.WriteAllText(AndroidManifestPath, content);
-            AssetDatabase.Refresh();
-            QuickLog.Info<HapticSettingsProvider>(
-                "Created '{0}' with the VIBRATE permission.", AndroidManifestPath);
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+            using (var writer = new StreamWriter(stream))
+                writer.Write(content);
         }
 
         #endregion

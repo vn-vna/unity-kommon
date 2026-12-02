@@ -36,8 +36,8 @@ namespace Com.Scheherazade.Common.Haptics
         private readonly Dictionary<string, HapticRhythm> _rhythmsById =
             new Dictionary<string, HapticRhythm>(32);
 
-        private readonly Dictionary<int, HapticRhythm> _rhythmsByHandle =
-            new Dictionary<int, HapticRhythm>(16);
+        private readonly Dictionary<int, (int Generation, HapticRhythm Rhythm)> _rhythmsByHandle =
+            new Dictionary<int, (int Generation, HapticRhythm Rhythm)>(8);
 
         #endregion
 
@@ -139,10 +139,11 @@ namespace Com.Scheherazade.Common.Haptics
                 return HapticHandle.Invalid;
             }
 
-            HapticHandle handle = _runner.Play(rhythm, active, intensityScale);
+            if (!Haptics.Enabled || Haptics.IntensityScale <= 0f) return HapticHandle.Invalid;
+            HapticHandle handle = _runner.Play(rhythm, active, intensityScale * Haptics.IntensityScale);
             if (handle.IsValid)
             {
-                _rhythmsByHandle[handle.Id] = rhythm;
+                _rhythmsByHandle[handle.Id] = (handle.Generation, rhythm);
                 RhythmStarted?.Invoke(rhythm, handle);
             }
             return handle;
@@ -154,9 +155,11 @@ namespace Com.Scheherazade.Common.Haptics
 
             _runner?.Stop(handle);
 
-            if (_rhythmsByHandle.Remove(handle.Id, out HapticRhythm rhythm))
+            if (_rhythmsByHandle.TryGetValue(handle.Id, out var record)
+                && record.Generation == handle.Generation)
             {
-                RhythmStopped?.Invoke(rhythm, handle);
+                _rhythmsByHandle.Remove(handle.Id);
+                RhythmStopped?.Invoke(record.Rhythm, handle);
             }
         }
 
@@ -188,11 +191,11 @@ namespace Com.Scheherazade.Common.Haptics
             float durationSeconds = DefaultCueDuration)
         {
             IHapticProvider active = ActiveProvider();
-            if (active == null) return;
+            if (active == null || !Haptics.Enabled || Haptics.IntensityScale <= 0f || intensity <= 0f) return;
 
             HapticKeyframe keyframe = new HapticKeyframe(
                 0f, durationSeconds, Mathf.Clamp01(intensity), 0.5f, type);
-            active.Cue(keyframe, 1f);
+            active.Cue(keyframe, Haptics.IntensityScale);
         }
 
         /// <summary>
@@ -200,7 +203,7 @@ namespace Com.Scheherazade.Common.Haptics
         /// </summary>
         public bool Supports(HapticWaveformType type)
         {
-            return _provider != null && _provider.SupportsWaveform(type);
+            return IsAvailable && _provider.SupportsWaveform(type);
         }
 
         #endregion

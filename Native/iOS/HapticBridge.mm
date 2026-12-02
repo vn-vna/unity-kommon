@@ -54,7 +54,12 @@ static BOOL HapticRuntimeIsAvailable() {
 #if TARGET_OS_SIMULATOR
     return NO;
 #else
-    return YES;
+    // Public capability query: do not claim an iPad/unsupported device can
+    // produce haptics merely because it is not a simulator.
+    if (@available(iOS 13.0, *)) {
+        return [CHHapticEngine capabilitiesForHardware].supportsHaptics;
+    }
+    return NO;
 #endif
 }
 
@@ -173,6 +178,13 @@ void haptic_cue(int type, float intensity) {
     if (!HapticRuntimeIsAvailable()) return;
 
     float clamped = intensity < 0 ? 0 : (intensity > 1 ? 1 : intensity);
+    if (clamped <= 0) return;
+    // All discrete cues honor the user strength, including notification and
+    // selection generators whose own APIs have no intensity parameter.
+    if (type == NotificationSuccess || type == NotificationWarning ||
+        type == NotificationError || type == SelectionTick) {
+        type = clamped < 0.5f ? LightImpact : (clamped < 0.85f ? MediumImpact : HeavyImpact);
+    }
     PlayDiscreteImpact((HapticWaveformType)type, clamped);
 }
 

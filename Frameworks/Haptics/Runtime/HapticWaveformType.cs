@@ -14,6 +14,7 @@ namespace Com.Scheherazade.Common.Haptics
         NotificationError,   // UINotificationFeedbackGenerator error
         SelectionTick,       // UISelectionFeedbackGenerator.SelectionChanged
         VibrationBurst,      // continuous long-buzz driver (Begin/Update/End)
-        Custom               // raw intensity / frequency / duration
+        Custom,              // raw intensity / frequency / duration
+        VibrationPulse = 9    // discrete Android timed amplitude cue (no continuous token)
     }
 }

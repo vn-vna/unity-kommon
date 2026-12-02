@@ -1,2 +1,24 @@
 fileFormatVersion: 2
 guid: d74d43f8d685e7c4fa86f78547bd17b7
+PluginImporter:
+  externalObjects: {}
+  serializedVersion: 2
+  isPreloaded: 0
+  isOverridable: 0
+  isExplicitlyReferenced: 0
+  validateReferences: 1
+  platformData:
+  - first:
+      Any:
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      iPhone: iOS
+    second:
+      enabled: 1
+      settings:
+        FrameworkDependencies: CoreHaptics;UIKit
+  userData:
+  assetBundleName:
+  assetBundleVariant:

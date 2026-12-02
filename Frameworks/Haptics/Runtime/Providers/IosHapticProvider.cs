@@ -15,7 +15,7 @@ namespace Com.Scheherazade.Common.Haptics
     {
         #region Constants
 
-        private const float DefaultIntensityMultiplier = 1.35f;
+        private const float DefaultIntensityMultiplier = 1f;
 
         #endregion
 
@@ -54,6 +54,8 @@ namespace Com.Scheherazade.Common.Haptics
 
         public bool SupportsWaveform(HapticWaveformType type)
         {
+            if (type == HapticWaveformType.VibrationPulse) return false;
+            if (!_isAvailable) return false;
             if (type == HapticWaveformType.VibrationBurst)
                 return NativeHapticBridge.haptic_supportsContinuous();
 
@@ -87,6 +89,7 @@ namespace Com.Scheherazade.Common.Haptics
 
         public void Cue(HapticKeyframe keyframe, float intensityScale = 1f)
         {
+            if (keyframe.Waveform == HapticWaveformType.VibrationPulse) return;
 #if UNITY_IOS && !UNITY_EDITOR && !PLA_CREATIVE_BUILD
             if (!_isAvailable) return;
 

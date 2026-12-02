@@ -41,6 +41,9 @@ namespace Com.Scheherazade.Common.Haptics
         [Tooltip("When true, the timeline restarts after the last keyframe")]
         [SerializeField] private bool _loop;
 
+        [Tooltip("Nonloop discrete timelines only: skip expired keys and emit only the newest due key after a stalled frame.")]
+        [SerializeField] private bool _skipLateDiscreteKeys;
+
         [Tooltip("Legacy unified timeline retained as a migration fallback")]
         [SerializeField, HideInInspector]
         private HapticKeyframe[] _keyframes = PortableArray.Empty<HapticKeyframe>();
@@ -88,6 +91,12 @@ namespace Com.Scheherazade.Common.Haptics
         {
             get => _loop;
             set => _loop = value;
+        }
+
+        public bool SkipLateDiscreteKeys
+        {
+            get => _skipLateDiscreteKeys;
+            set => _skipLateDiscreteKeys = value;
         }
 
         public HapticKeyframe[] Keyframes

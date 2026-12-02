@@ -26,6 +26,19 @@ namespace Com.Scheherazade.Common.Haptics
     public class Haptics
     {
         private static bool _enabled = true;
+        private static float _intensityScale = 1f;
+        /// <summary>Device-local user multiplier. Changes cancel old timelines immediately.</summary>
+        public static float IntensityScale
+        {
+            get => _intensityScale;
+            set
+            {
+                float next = float.IsNaN(value) || float.IsInfinity(value) ? 1f : Mathf.Clamp01(value);
+                if (_intensityScale == next) return;
+                _intensityScale = next;
+                StopAll();
+            }
+        }
 
         private Haptics() { }
 
