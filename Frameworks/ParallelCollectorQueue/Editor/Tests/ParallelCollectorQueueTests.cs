@@ -203,17 +203,129 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue.Tests
         }
 
         [Test]
-        public void LinkedGroupsMustContainExactlyTwoMembersInMultipleQueues()
+        public void LinkedGroupsNeedAtLeastTwoMembersAndEnoughDistinctQueues()
         {
             Assert.Throws<ArgumentException>(() => new QueueModel(new[] { new CollectorDefinition(0, 0, 1, 7) }));
             Assert.Throws<ArgumentException>(() => new QueueModel(new[]
             {
                 new CollectorDefinition(0, 0, 1, 7), new CollectorDefinition(1, 0, 1, 7), new CollectorDefinition(2, 0, 1, 7)
-            }));
+            }, queueCount: 2));
             Assert.Throws<ArgumentException>(() => new QueueModel(new[]
             {
                 new CollectorDefinition(0, 0, 1, 7), new CollectorDefinition(1, 0, 1, 7)
             }, queueCount: 1));
+        }
+
+        [Test]
+        public void ThreeMembersAreCoAdmittedAcrossNonadjacentReserveRecordsAndHoldUntilAllFilled()
+        {
+            var queue = new QueueModel(new[]
+            {
+                new CollectorDefinition(0, 0, 1, 7), new CollectorDefinition(1, 1, 1),
+                new CollectorDefinition(2, 2, 1, 7), new CollectorDefinition(3, 3, 1),
+                new CollectorDefinition(4, 4, 1, 7)
+            }, queueCount: 3, targetDepth: 1);
+            Assert.That(queue.ReserveCount, Is.EqualTo(2));
+            Assert.That(queue.GetQueuedCollector(0, 0).Definition.Id, Is.EqualTo(0));
+            Assert.That(queue.GetQueuedCollector(1, 0).Definition.Id, Is.EqualTo(2));
+            Assert.That(queue.GetQueuedCollector(2, 0).Definition.Id, Is.EqualTo(4));
+            CollectFront(queue, 2); Drain(queue);
+            CollectFront(queue, 0); Drain(queue);
+            Assert.That(queue.RemovedCount, Is.Zero);
+            Assert.That(queue.GetQueuedCollector(0, 0).IsHeld, Is.True);
+            Assert.That(queue.GetQueuedCollector(2, 0).IsHeld, Is.True);
+            CollectFront(queue, 1);
+            var events = Drain(queue);
+            Assert.That(events.FindAll(e => e.Kind == CollectorQueueEventKind.CollectorRemoved).ConvertAll(e => e.Collector.Definition.Id),
+                Is.EqualTo(new[] { 0, 2, 4 }));
+            Assert.That(queue.RemovedCount, Is.EqualTo(3));
+            AssertOwnership(queue);
+        }
+
+        [Test]
+        public void ChainCompletionRejectsAtomicallyUnderEventPressureThenRetriesAndRefillsWholeGroup()
+        {
+            var definitions = new CollectorDefinition[12];
+            for (int id = 0; id < definitions.Length; id++) definitions[id] = new CollectorDefinition(id, id % 4, 2, id / 4);
+            var queue = new QueueModel(definitions, queueCount: 4, targetDepth: 1, eventCapacity: 19);
+            Assert.That(queue.MaximumEventsPerCollection, Is.EqualTo(19));
+            for (int column = 0; column < 3; column++) { CollectFront(queue, column); Drain(queue); }
+            var tail = queue.GetQueuedCollector(3, 0);
+            Assert.That(queue.TryCollect(3, tail.Handle, tail.Definition.TypeId, 1, out _), Is.EqualTo(CollectorCollectionStatus.Accepted));
+            long credits = queue.CollectedUnits;
+            Assert.That(queue.TryCollect(3, tail.Handle, tail.Definition.TypeId, 1, out int accepted), Is.EqualTo(CollectorCollectionStatus.EventBufferFull));
+            Assert.That(accepted, Is.Zero);
+            Assert.That(queue.CollectedUnits, Is.EqualTo(credits));
+            Assert.That(queue.RemovedCount, Is.Zero);
+            Assert.That(queue.GetCollectorAt(3).RemainingUnits, Is.EqualTo(1));
+            Drain(queue);
+            CollectFront(queue, 3);
+            Assert.That(queue.PendingEventCount, Is.LessThanOrEqualTo(queue.MaximumEventsPerCollection));
+            Assert.That(queue.RemovedCount, Is.EqualTo(4));
+            Assert.That(queue.ReserveCount, Is.EqualTo(4));
+            for (int column = 0; column < 4; column++)
+                Assert.That(queue.GetQueuedCollector(column, 0).Definition.LinkedGroupId, Is.EqualTo(1));
+            AssertOwnership(queue);
+            Assert.Throws<ArgumentOutOfRangeException>(() => new QueueModel(definitions, 4, 1, eventCapacity: 18));
+        }
+
+        [Test]
+        public void WarmChainHoldRemovalRefillAndEventPollingAllocateNoManagedMemory()
+        {
+            var definitions = new CollectorDefinition[128];
+            for (int id = 0; id < definitions.Length; id++) definitions[id] = new CollectorDefinition(id, 0, 1, id / 4);
+            var queue = new QueueModel(definitions, 4, 1);
+            for (int column = 0; column < 4; column++) { CollectFront(queue, column); Drain(queue); }
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            while (!queue.IsCompleted)
+            {
+                for (int column = 0; column < 4; column++)
+                {
+                    queue.TryGetFront(column, out var front);
+                    queue.TryCollect(column, front.Handle, 0, 1, out _);
+                    while (queue.TryDequeueEvent(out _)) { }
+                }
+            }
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.That(allocated, Is.Zero);
+            Assert.That(queue.RemovedCount, Is.EqualTo(128));
+            Assert.That(queue.CollectedUnits, Is.EqualTo(128));
+        }
+
+        [TestCase(31)]
+        [TestCase(412)]
+        public void SeededMixedChainGroupsDrainWithoutCyclesOrLostOwnership(int seed)
+        {
+            var random = new Random(seed);
+            for (int iteration = 0; iteration < 20; iteration++)
+            {
+                int columns = random.Next(3, 9);
+                var definitions = new List<CollectorDefinition>();
+                for (int group = 0; group < 20; group++)
+                {
+                    int members = random.Next(1, columns + 1);
+                    for (int member = 0; member < members; member++)
+                        definitions.Add(new CollectorDefinition(definitions.Count, random.Next(4), random.Next(1, 5), members == 1 ? -1 : group));
+                }
+                for (int index = definitions.Count - 1; index > 0; index--)
+                {
+                    int other = random.Next(index + 1);
+                    (definitions[index], definitions[other]) = (definitions[other], definitions[index]);
+                }
+                var queue = new QueueModel(definitions, columns, random.Next(1, 4));
+                int commands = 0;
+                while (!queue.IsCompleted)
+                {
+                    int column = FindEligibleFront(queue);
+                    Assert.That(column, Is.GreaterThanOrEqualTo(0), "Whole-group co-admission must not cross FIFO groups.");
+                    CollectFront(queue, column);
+                    Assert.That(queue.PendingEventCount, Is.LessThanOrEqualTo(queue.EventCapacity));
+                    Drain(queue);
+                    AssertOwnership(queue);
+                    Assert.That(++commands, Is.LessThanOrEqualTo(definitions.Count));
+                }
+                Assert.That(queue.CollectedUnits, Is.EqualTo(queue.TotalRequiredUnits));
+            }
         }
 
         [Test]

@@ -88,15 +88,15 @@ var linked = new ParallelCollectorQueue(new[]
 }, queueCount: 2, targetDepth: 1);
 ```
 
-Each nonnegative group ID must identify **exactly two** definitions; at least two queues are required. IDs are stable throughout admission/removal.
+Each nonnegative group ID identifies **two through queueCount** definitions, at most one member per queue. IDs are stable throughout admission/removal. Pairs retain their existing behavior; the game layer validates its authored edges and collapses each simple chain into one group.
 
-**Deliberate base policy, not exact Sand Drop placement:** when the next reserve box belongs to a pair, both members are co-admitted at once. The first goes to the queue being filled; the partner goes to the shortest **other** queue, with ties resolved by lower queue index. Removing a partner early preserves the relative order of all other reserve entries. During startup, already-filled positions are skipped as assignment proceeds round-robin.
+**Deliberate base policy, not exact Sand Drop placement:** when the next reserve box belongs to a group, all members are co-admitted at once. The first goes to the queue being filled; remaining members in authored order go to the shortest **unused** queues, with ties resolved by lower queue index. Pulling members from reserve preserves the relative order of all other reserve entries. During startup, already-filled positions are skipped as assignment proceeds round-robin.
 
-Pairs may therefore pull a member from later in reserve and exceed a destination's target depth. Target depth is **not a hard capacity**. This co-admission policy keeps both members reachable in distinct queues and preserves admission order of linked groups across queues, avoiding crossed hold cycles. Do not replace it with independently distributing all authored pair members round-robin.
+Groups may therefore pull members from later in reserve and exceed a destination's target depth. Target depth is **not a hard capacity**. This co-admission policy keeps all members reachable in distinct queues and preserves admission order of linked groups across queues, avoiding crossed hold cycles. Do not replace it with independently distributing authored members round-robin.
 
-Filling the first member credits its quantity and emits `CollectorFilled`, but the member stays queued and rejects further offers as `FilledHeld`. The final member causes both removals in original authored order, then regular queues refill last-to-first. `CollectorRemoved`, not `CollectorFilled`, is the corresponding hook for effects that require physical/logical queue departure. A held member still contributes to `RemainingCollectorCount`.
+Filling a member credits its quantity and emits `CollectorFilled`, but it stays queued and rejects further offers as `FilledHeld` until every member is filled. The final fill causes all group removals atomically in original authored order, then regular queues refill last-to-first. `CollectorRemoved`, not `CollectorFilled`, is the corresponding hook for effects that require physical/logical queue departure. A held member still contributes to `RemainingCollectorCount`.
 
-No arbitrary dependency graphs, variable-size groups, adaptive color-pressure policy, hidden/extra queues, shuffle or forced nonfront delivery are included in the base.
+Fixed-column mode retains exact authored order, rejects repeated columns inside a group and rejects cycles in the collapsed FIFO removal graph. No arbitrary dependency graphs, adaptive color-pressure policy, hidden/extra queues, shuffle or forced nonfront delivery are included in the base.
 
 ## Ownership, notifications and back-pressure
 
@@ -109,7 +109,7 @@ CargoCollected → CollectorFilled → CollectorRemoved
 → zero or more CollectorQueued → FrontChanged → Completed (only if all removed)
 ```
 
-Partial intake emits only `CargoCollected`. A first linked fill emits `CargoCollected` and `CollectorFilled`. Group release emits two removal facts before any refill facts. Initialization creates no events: query the initial snapshot. Empty input is already completed and emits no completion event.
+Partial intake emits only `CargoCollected`. A held linked fill emits `CargoCollected` and `CollectorFilled`. Group release emits one removal fact per member before any refill facts. Initialization creates no events: query the initial snapshot. Empty input is already completed and emits no completion event.
 
 Choose **one consumption strategy**:
 
@@ -118,7 +118,7 @@ Choose **one consumption strategy**:
 
 Dispatch is not a durable exactly-once delivery bus: if an observer throws, the current event remains queued. On retry, prior subscribers may see it again; use the instance-local `Sequence` to reconcile/idempotently consume events. Model credits are **not** reapplied by dispatch retries.
 
-Events use preallocated storage. `eventCapacity: 0` automatically chooses `max(64, queueCount + 9)`; explicit capacities must be at least `queueCount + 9`. A completing command reserves a conservative upper bound (all possible front changes plus group/refill facts). It can return `EventBufferFull` before the array is literally full. This rejects the **whole offer** without changing demand, counters, ownership, events or sequence; drain facts and retry. Do not ignore this status or delete producer cargo on rejection.
+Events use preallocated storage. `MaximumEventsPerCollection` is `max(queueCount + 9, queueCount + 3 + 3 * maximumGroupSize)` (maximumGroupSize is at least 1). `eventCapacity: 0` chooses `max(64, MaximumEventsPerCollection)`; explicit capacities must hold that budget. Existing pair-only capacities remain valid. A completing command reserves a conservative upper bound (all possible front changes plus group/refill facts). It can return `EventBufferFull` before the array is literally full. This rejects the **whole offer** without changing demand, counters, ownership, events or sequence; drain facts and retry. Do not ignore this status or delete producer cargo on rejection.
 
 Expected rejection statuses: InvalidQueue, InvalidQuantity, Empty, StaleCollector, Blocked, TypeMismatch, FilledHeld, EventBufferFull. All return zero accepted units. Invalid construction/query usage throws rather than silently repairing content.
 
@@ -139,7 +139,7 @@ Animations are cosmetic. An arrival callback must never call `TryCollect` again 
 
 ## Performance boundaries
 
-Records and intrusive list links live in fixed arrays; reserve removal, queue append/removal and front lookup are O(1). No per-unit reference objects, LINQ, coroutines or Unity objects are created by collection or event polling. Completion checks/notifications scan the small queue count; partner admission searches other queue lengths. Positional list queries walk to the requested position; use front lookup for delivery hot paths.
+Records, immutable group memberships and intrusive list links live in fixed arrays; individual reserve removal, queue append/removal and front lookup are O(1). No per-unit reference objects, LINQ, coroutines or Unity objects are created by collection or event polling. Completion checks scan the bounded group and queue count; co-admission searches unused queue lengths. Positional list queries walk to the requested position; use front lookup for delivery hot paths.
 
 The warmed partial-collection allocation test excludes construction, NUnit assertions, observer code and presentation. It is not a device benchmark or proof of an allocation-free entire game. Create model data once per run, drain notifications, pool only consumer-owned views, and measure the actual integration.
 

@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
 {
     /// <summary>
-    /// Single-threaded, manually driven collector queues with a shared FIFO reserve.
+        /// Single-threaded collector queues with shared-reserve or explicit fixed-column admission.
     /// Collection updates authoritative demand synchronously. Drain buffered events
     /// only after the caller has reconciled its own cargo/transport ownership.
     /// </summary>
@@ -32,7 +32,7 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
         public bool IsCompleted => RemovedCount == CollectorCount;
         public int PendingEventCount => _eventCount;
         public int EventCapacity => _events.Length;
-        public int MaximumEventsPerCollection => QueueCount + 9;
+        public int MaximumEventsPerCollection { get; }
         #endregion
 
         #region Private Fields
@@ -42,6 +42,9 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
         private readonly bool[] _blocked;
         private readonly int[] _previousFronts;
         private readonly CollectorQueueEvent[] _events;
+        private readonly int[][] _groups;
+        private readonly int _maximumGroupSize;
+        private readonly bool[] _admissionQueues;
         private int _eventHead;
         private int _eventCount;
         private long _eventSequence;
@@ -51,17 +54,17 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
 
         #region Construction
         /// <param name="definitions">Copied in authored reserve order; IDs must be unique.</param>
-        /// <param name="queueCount">Positive parallel queue count; linked pairs require at least two.</param>
-        /// <param name="targetDepth">Desired queue depth, not a hard cap for linked partner admission.</param>
-        /// <param name="eventCapacity">0 chooses an automatic capacity. Explicit capacities must be at least queueCount + 9.</param>
+        /// <param name="queueCount">Positive parallel queue count; each linked group needs one queue per member.</param>
+        /// <param name="targetDepth">Desired queue depth, not a hard cap for linked group admission.</param>
+        /// <param name="eventCapacity">0 chooses automatic capacity. Explicit capacities must hold MaximumEventsPerCollection.</param>
+        /// <param name="fixedColumns">Optional column per authored record. All records are queued in exact column order; no reserve/refill/reordering.</param>
         public ParallelCollectorQueue(IReadOnlyList<CollectorDefinition> definitions, int queueCount = 4,
-            int targetDepth = 3, int eventCapacity = 0)
+            int targetDepth = 3, int eventCapacity = 0, IReadOnlyList<int> fixedColumns = null)
         {
             if (definitions == null) throw new ArgumentNullException(nameof(definitions));
             if (queueCount < 1 || queueCount > int.MaxValue - 9) throw new ArgumentOutOfRangeException(nameof(queueCount));
             if (targetDepth < 1) throw new ArgumentOutOfRangeException(nameof(targetDepth));
-            if (eventCapacity < 0 || (eventCapacity != 0 && eventCapacity < queueCount + 9))
-                throw new ArgumentOutOfRangeException(nameof(eventCapacity), "Event capacity must be zero or at least queueCount + 9.");
+            if (eventCapacity < 0) throw new ArgumentOutOfRangeException(nameof(eventCapacity));
 
             TargetDepth = targetDepth;
             _records = new Record[definitions.Count];
@@ -69,7 +72,7 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
             _byId = new Dictionary<int, int>(definitions.Count);
             _blocked = new bool[queueCount];
             _previousFronts = new int[queueCount];
-            _events = new CollectorQueueEvent[eventCapacity == 0 ? Math.Max(64, queueCount + 9) : eventCapacity];
+            _admissionQueues = new bool[queueCount];
             for (int index = 0; index < _lists.Length; index++)
                 _lists[index] = new IndexList { Head = NotListed, Tail = NotListed };
 
@@ -87,18 +90,128 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
                     List = NotListed,
                     Previous = NotListed,
                     Next = NotListed,
-                    Partner = NotListed
+                    Group = NotListed
                 };
                 total += definition.RequiredUnits;
                 Append(ReserveList, index);
             }
             TotalRequiredUnits = total;
-            LinkPairs();
-            FillInitialQueues();
+            _groups = LinkGroups();
+            _maximumGroupSize = 1;
+            foreach (int[] group in _groups) _maximumGroupSize = Math.Max(_maximumGroupSize, group.Length);
+            long maximumEvents = Math.Max((long)queueCount + 9, queueCount + 3L + 3L * _maximumGroupSize);
+            if (maximumEvents > int.MaxValue || (eventCapacity != 0 && eventCapacity < maximumEvents))
+                throw new ArgumentOutOfRangeException(nameof(eventCapacity), "Event capacity must hold a complete linked-group transaction.");
+            MaximumEventsPerCollection = (int)maximumEvents;
+            _events = new CollectorQueueEvent[eventCapacity == 0 ? Math.Max(64, MaximumEventsPerCollection) : eventCapacity];
+            if (fixedColumns == null) FillInitialQueues();
+            else
+            {
+                FixedCollectorColumns.Validate(definitions, fixedColumns, queueCount);
+                for (int index = 0; index < _records.Length; index++) MoveToQueue(index, fixedColumns[index], false);
+            }
         }
         #endregion
 
         #region Public Methods
+        /// <summary>Detached validation model. Handles belong to the copy, and no callbacks are copied.</summary>
+        public ParallelCollectorQueue CreateSimulationCopy()
+        {
+            RequireMutable();
+            return new ParallelCollectorQueue(this);
+        }
+
+        private ParallelCollectorQueue(ParallelCollectorQueue source)
+        {
+            _records = (Record[])source._records.Clone();
+            _lists = (IndexList[])source._lists.Clone();
+            _byId = new Dictionary<int, int>(source._byId);
+            _blocked = (bool[])source._blocked.Clone();
+            _previousFronts = new int[source.QueueCount];
+            _events = new CollectorQueueEvent[source.EventCapacity];
+            _groups = source._groups;
+            _maximumGroupSize = source._maximumGroupSize;
+            _admissionQueues = new bool[source.QueueCount];
+            TargetDepth = source.TargetDepth;
+            TotalRequiredUnits = source.TotalRequiredUnits;
+            CollectedUnits = source.CollectedUnits;
+            FilledCount = source.FilledCount;
+            RemovedCount = source.RemovedCount;
+            MaximumEventsPerCollection = source.MaximumEventsPerCollection;
+        }
+
+        /// <summary>
+        /// Explicit remote delivery to an admitted target. Linked targets retain front-only
+        /// semantics; blocked queues and held targets never accept. Uses the normal credit/removal ledger.
+        /// </summary>
+        public CollectorCollectionStatus TryCollectQueued(int queueIndex, CollectorHandle expected, int typeId,
+            int offeredUnits, out int acceptedUnits)
+        {
+            RequireMutable();
+            acceptedUnits = 0;
+            if (queueIndex < 0 || queueIndex >= QueueCount) return CollectorCollectionStatus.InvalidQueue;
+            if (!expected.BelongsTo(this) || !_byId.TryGetValue(expected.Id, out int index)
+                || _records[index].List != queueIndex + 1) return CollectorCollectionStatus.StaleCollector;
+            if (_lists[queueIndex + 1].Head == index)
+                return TryCollect(queueIndex, expected, typeId, offeredUnits, out acceptedUnits);
+            if (_blocked[queueIndex] || _records[index].Group != NotListed) return CollectorCollectionStatus.Blocked;
+            if (offeredUnits < 1) return CollectorCollectionStatus.InvalidQuantity;
+            if (_records[index].Remaining == 0) return CollectorCollectionStatus.FilledHeld;
+            if (_records[index].Definition.TypeId != typeId) return CollectorCollectionStatus.TypeMismatch;
+            int units = Math.Min(offeredUnits, _records[index].Remaining);
+            if (_events.Length - _eventCount < RequiredEventBudget(index, units))
+                return CollectorCollectionStatus.EventBufferFull;
+            _mutating = true;
+            try
+            {
+                for (int queue = 0; queue < QueueCount; queue++) _previousFronts[queue] = _lists[queue + 1].Head;
+                _records[index].Remaining -= units;
+                CollectedUnits += units;
+                Enqueue(CollectorQueueEventKind.CargoCollected, queueIndex, index, units: units);
+                if (_records[index].Remaining == 0) CompleteCollector(index, queueIndex);
+                PublishFrontChanges();
+                if (IsCompleted) Enqueue(CollectorQueueEventKind.Completed, NotListed, NotListed);
+                acceptedUnits = units;
+                return CollectorCollectionStatus.Accepted;
+            }
+            finally { _mutating = false; }
+        }
+
+        /// <summary>Permutes only a contiguous, uncredited, unlinked segment; IDs and columns are preserved.</summary>
+        public bool TryReorderUncreditedSegment(int queueIndex, int start, IReadOnlyList<int> orderedIds)
+        {
+            RequireMutable();
+            ValidateQueue(queueIndex);
+            if (orderedIds == null || orderedIds.Count < 2 || start < 0
+                || start > GetQueueCount(queueIndex) - orderedIds.Count || _blocked[queueIndex]
+                || _events.Length - _eventCount < 1) return false;
+            var order = new int[GetQueueCount(queueIndex)];
+            for (int row = 0; row < order.Length; row++) order[row] = GetListItem(queueIndex + 1, row);
+            var members = new HashSet<int>();
+            for (int row = start; row < start + orderedIds.Count; row++)
+            {
+                Record record = _records[order[row]];
+                if (record.Group != NotListed || record.Remaining != record.Definition.RequiredUnits) return false;
+                members.Add(record.Definition.Id);
+            }
+            bool changed = false;
+            for (int offset = 0; offset < orderedIds.Count; offset++)
+            {
+                int id = orderedIds[offset];
+                if (!members.Remove(id)) return false;
+                changed |= _records[order[start + offset]].Definition.Id != id;
+                order[start + offset] = _byId[id];
+            }
+            if (!changed) return false;
+            int previous = _lists[queueIndex + 1].Head;
+            foreach (int index in order) Unlink(index);
+            foreach (int index in order) Append(queueIndex + 1, index);
+            int current = _lists[queueIndex + 1].Head;
+            if (current != previous)
+                Enqueue(CollectorQueueEventKind.FrontChanged, queueIndex, current, Handle(previous));
+            return true;
+        }
+
         public int GetQueueCount(int queueIndex)
         {
             ValidateQueue(queueIndex);
@@ -237,23 +350,31 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
                 throw new ArgumentException("Every collector needs nonnegative IDs and positive required units.", "definitions");
         }
 
-        private void LinkPairs()
+        private int[][] LinkGroups()
         {
-            var firstByGroup = new Dictionary<int, int>();
+            var byGroup = new Dictionary<int, List<int>>();
+            var groups = new List<List<int>>();
             for (int index = 0; index < _records.Length; index++)
             {
                 int group = _records[index].Definition.LinkedGroupId;
                 if (group == CollectorDefinition.NoLinkedGroup) continue;
-                if (QueueCount < 2) throw new ArgumentException("Linked collectors require at least two queues.", "definitions");
-                if (!firstByGroup.TryGetValue(group, out int first)) { firstByGroup.Add(group, index); continue; }
-                if (_records[first].Partner != NotListed) throw new ArgumentException("A linked group must have exactly two collectors.", "definitions");
-                _records[first].Partner = index;
-                _records[index].Partner = first;
+                if (!byGroup.TryGetValue(group, out var members))
+                {
+                    members = new List<int>();
+                    byGroup.Add(group, members);
+                    groups.Add(members);
+                }
+                members.Add(index);
             }
-            foreach (int first in firstByGroup.Values)
+            var result = new int[groups.Count][];
+            for (int group = 0; group < result.Length; group++)
             {
-                if (_records[first].Partner == NotListed) throw new ArgumentException("A linked group must have exactly two collectors.", "definitions");
+                if (groups[group].Count < 2 || groups[group].Count > QueueCount)
+                    throw new ArgumentException("A linked group needs at least two collectors and at most one member per queue.", "definitions");
+                result[group] = groups[group].ToArray();
+                foreach (int index in result[group]) _records[index].Group = group;
             }
+            return result;
         }
 
         private void FillInitialQueues()
@@ -270,21 +391,28 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
         private void AdmitNext(int queueIndex, bool notify)
         {
             int index = _lists[ReserveList].Head;
-            int partner = _records[index].Partner;
+            int group = _records[index].Group;
             MoveToQueue(index, queueIndex, notify);
-            if (partner == NotListed) return;
-            // Co-admit both members, in admission order, to distinct queue tails. A later
+            if (group == NotListed) return;
+            Array.Clear(_admissionQueues, 0, _admissionQueues.Length);
+            _admissionQueues[queueIndex] = true;
+            // Co-admit all members, in authored order, to distinct queue tails. A later
             // group cannot cross an earlier group's order and create a linked hold cycle.
-            int destination = ShortestOtherQueue(queueIndex);
-            MoveToQueue(partner, destination, notify);
+            foreach (int member in _groups[group])
+            {
+                if (member == index) continue;
+                int destination = ShortestUnusedQueue();
+                _admissionQueues[destination] = true;
+                MoveToQueue(member, destination, notify);
+            }
         }
 
-        private int ShortestOtherQueue(int excluded)
+        private int ShortestUnusedQueue()
         {
             int selected = NotListed;
             for (int queue = 0; queue < QueueCount; queue++)
             {
-                if (queue == excluded) continue;
+                if (_admissionQueues[queue]) continue;
                 if (selected == NotListed || _lists[queue + 1].Count < _lists[selected + 1].Count) selected = queue;
             }
             return selected;
@@ -300,25 +428,29 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
         private int RequiredEventBudget(int index, int units)
         {
             if (units < _records[index].Remaining) return 1;
-            int partner = _records[index].Partner;
-            if (partner != NotListed && _records[partner].Remaining > 0) return 2;
-            // Each removal opens at most one refill slot; each refill admits at most a pair.
-            int removals = partner == NotListed ? 1 : 2;
-            return 3 + 3 * removals + QueueCount;
+            int group = _records[index].Group;
+            if (group != NotListed)
+            {
+                foreach (int member in _groups[group])
+                    if (member != index && _records[member].Remaining > 0) return 2;
+            }
+            // k removals open at most k refill slots; the last co-admission can overshoot
+            // by at most maximumGroupSize - 1. Include fill/cargo/completion and all fronts.
+            int removals = group == NotListed ? 1 : _groups[group].Length;
+            return 3 + 2 * removals + _maximumGroupSize + QueueCount;
         }
 
         private void CompleteCollector(int index, int queueIndex)
         {
             FilledCount++;
             Enqueue(CollectorQueueEventKind.CollectorFilled, queueIndex, index);
-            int partner = _records[index].Partner;
-            if (partner != NotListed && _records[partner].Remaining > 0) return;
-            if (partner == NotListed) RemoveCollector(index);
+            int group = _records[index].Group;
+            if (group == NotListed) RemoveCollector(index);
             else
             {
+                foreach (int member in _groups[group]) if (_records[member].Remaining > 0) return;
                 // Stable authored order, independent of which member received the last unit.
-                RemoveCollector(Math.Min(index, partner));
-                RemoveCollector(Math.Max(index, partner));
+                foreach (int member in _groups[group]) RemoveCollector(member);
             }
             RefillQueues();
         }
@@ -430,7 +562,7 @@ namespace Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue
             public int List;
             public int Previous;
             public int Next;
-            public int Partner;
+            public int Group;
         }
 
         private struct IndexList
