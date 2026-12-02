@@ -147,6 +147,14 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
     {
         [Tooltip("Display name for this build profile (also used as {profile-name} placeholder).")]
         public string profileName = "New Build Profile";
+        public string projectBuilderId;
+        public string nativeProfileGuid;
+        public bool refuseExistingOutput;
+        internal bool HasExternalOwner => !string.IsNullOrWhiteSpace(projectBuilderId)
+            || !string.IsNullOrWhiteSpace(nativeProfileGuid);
+        [NonSerialized] internal string confirmedOutputPath;
+        [NonSerialized] internal string confirmedContext;
+        [NonSerialized] internal DateTime? resolutionTime;
 
         [Tooltip("Index into NoBuildSettings.sceneSets. -1 means none.")]
         public int sceneSetIndex = -1;

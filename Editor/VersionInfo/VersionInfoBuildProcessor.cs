@@ -53,6 +53,9 @@ namespace Com.Scheherazade.Common.VIC.Editor
                 );
             }
 
+#if !CREATIVE_SIMULATOR_BUILD
+            // Keep stale-injection recovery above active for every variant.
+            // Creative builds do not inject the product's version resource.
             VersionInfoConfiguration config = FindConfig();
             if (config == null)
             {
@@ -109,6 +112,7 @@ namespace Com.Scheherazade.Common.VIC.Editor
 
             Debug.Log(
                 $"[VersionInfo] Injected version to '{filePath}': {version}");
+#endif
         }
         #endregion
 

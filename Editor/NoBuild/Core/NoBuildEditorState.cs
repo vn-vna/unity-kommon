@@ -17,7 +17,7 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
             EditorApplication.projectChanged += NoBuildToolbarState.RequestRepaint;
             Undo.undoRedoPerformed += NoBuildToolbarState.RequestRepaint;
             BuildExecutor.BuildCompleted += (profile, report) =>
-                SetResult($"Build succeeded: {profile.profileName} · {report.summary.totalTime:g} · {report.summary.totalSize / (1024 * 1024)} MB", report.summary.outputPath);
+                SetResult($"Build succeeded: {profile.profileName} · {report.summary.totalTime:g} · {report.summary.totalSize / (1024 * 1024)} MB", BuildExecutor.LastOutputPath ?? report.summary.outputPath);
             BuildExecutor.BuildFailed += (profile, message) => SetResult(message, failed: true);
         }
 

@@ -1,5 +1,20 @@
 # NoBuild
 
+## WebGL and protected output
+
+- Before building Android APK, AAB or exporting an Android project, activate the **classic Android platform profile** in Unity and wait for compilation/import to finish. Shared NoBuild preflight refuses a different active target; it does not switch targets automatically. Addressables resolves target-dependent catalog paths before Unity's internal player-build target switch, so that late switch cannot safely prepare Android content. The existing idle/compilation and native-profile guards also apply. Output templates and filenames are unchanged.
+
+- Classic WebGL uses existing scene/define sets, IL2CPP and Unity's current Web publishing settings. Install WebGL support, activate WebGL and finish compilation first. An active native profile blocks the classic route; activate the classic platform profile rather than mixing native and legacy inputs.
+- Set **Native Profile GUID** to link an exact active native WebGL profile. Native scenes, defines and settings are authoritative; legacy overrides are not applied. GUID strings survive JSON profile snapshots.
+- Alternatively set **Project Builder ID**. The project registers its cheap inspector and authoritative commit using `NoBuildProjectBuilders.Register(string, Func<string, NoBuildProjectBuildPreview>, Func<string, BuildReport>)`. The two routes are exclusive, WebGL-only, and missing adapters fail closed. A successful adapter must finish staging/restoration before returning; throw on failure. NoBuild reports the requested final destination independently of the raw build report.
+- `{datetime-minute}` is invariant local `yyMMdd-HHmm`. Folder and filename resolution share one clock. Confirmation pins output and context; changed ownership/scenes/defines/native inputs require a new confirmation. **Refuse Existing Output** rejects collisions; native/delegated destinations always reject collisions.
+- WebGL destinations are extensionless folders. Android APK/AAB still resolve `.apk`/`.aab` and retain Android-only deployment.
+- Project preset examples: folder `{project-root}/Builds/Android`, name `sof-v{app-version}-b{app-bundle}-{datetime-minute}`; Creative uses `{project-root}/Builds/Simulation` and its registered project-owned builder. Presets and game policy remain project-owned.
+
+### Design compliance
+
+Extends existing `UI/NoBuildSettingsProvider.cs`, `UI/NoBuildDropdowns.cs` and shared preflight/executor, without new chrome. D01–D08, D11–D13 comply by compact labeled fields, single-owner inputs, shared preview/commit validation, explicit cancellation and bounded inspection. D09–D10 not applicable (no motion/layout redesign). Baseline: workspace Level Editor design contract/inventory; no exceptions. Unity tests, live UI/theme/scale/keyboard review and actual builds remain parent-owned and unrun here.
+
 Open **Dev Menu → Tools → NoBuild** or use **Manage…** in the NoBuild toolbar menu.
 
 ## Scene and define workflows

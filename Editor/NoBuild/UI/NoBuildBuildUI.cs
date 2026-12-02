@@ -9,6 +9,9 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
         internal static void ShowConfirmation(Rect rect, BuildProfile profile, NoBuildSettings settings)
         {
             BuildProfile snapshot = JsonUtility.FromJson<BuildProfile>(JsonUtility.ToJson(profile));
+            var preview = BuildPreflight.Evaluate(snapshot, settings);
+            snapshot.confirmedOutputPath = preview.OutputPath;
+            snapshot.confirmedContext = preview.Context(snapshot);
             Com.Scheherazade.Common.Editor.CustomPopupDropdown.Show(rect,
                 NoBuildDropdowns.CreateBuildConfirmPopup(snapshot, settings,
                     () => BuildExecutor.Build(snapshot),
@@ -47,7 +50,8 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
             }
             if (result.DefinesToAdd.Length > 0)
                 EditorGUILayout.LabelField("Build-only additions: " + string.Join(", ", result.DefinesToAdd), EditorStyles.wordWrappedMiniLabel);
-            EditorGUILayout.LabelField("Other existing defines are preserved.", EditorStyles.miniLabel);
+            if (!profile.HasExternalOwner)
+                EditorGUILayout.LabelField("Other existing defines are preserved.", EditorStyles.miniLabel);
         }
 
         internal static void DrawLastResult()

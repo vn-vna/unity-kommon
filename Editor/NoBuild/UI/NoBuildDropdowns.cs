@@ -659,15 +659,17 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
                 GUILayout.Space(4);
 
                 BuildConfiguration config = _profile.buildConfiguration;
-                EditorGUILayout.LabelField("Target", config.platform + " · " + config.scriptingBackend);
-                EditorGUILayout.LabelField("Mode", config.developmentBuild ? "Development" : "Release");
+                EditorGUILayout.LabelField("Target", config.platform.ToString());
+                if (_profile.HasExternalOwner) EditorGUILayout.LabelField("Build owner", preflight.Owner);
+                else EditorGUILayout.LabelField("Mode", config.developmentBuild ? "Development" : "Release");
                 if (config.platform == BuildTarget.Android)
                     EditorGUILayout.LabelField("Artifact", (config.androidExportProject ? "Gradle project" : config.androidBuildAppBundle ? "AAB" : "APK")
                         + " · " + config.androidTargetArchitecture);
                 string defineSet = _profile.HasValidDefineSet(_settings)
                     ? _settings.scriptDefinitionSets[_profile.scriptDefinitionSetIndex].setName
                     : _profile.scriptDefinitionSetIndex == -1 ? "None (keep existing symbols)" : "Missing reference";
-                EditorGUILayout.LabelField("Defines", defineSet);
+                EditorGUILayout.LabelField("Defines", _profile.HasExternalOwner
+                    ? string.Join("; ", preflight.EffectiveDefines) : defineSet);
                 EditorGUILayout.LabelField("Scenes (first is startup)", EditorStyles.boldLabel);
                 foreach (string scene in preflight.ScenePaths)
                     EditorGUILayout.LabelField(System.IO.Path.GetFileNameWithoutExtension(scene), EditorStyles.miniLabel);

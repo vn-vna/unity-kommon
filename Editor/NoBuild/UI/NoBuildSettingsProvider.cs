@@ -1538,12 +1538,18 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
             NoBuildBuildUI.DrawReadiness(profile, s, preflight);
 
             nameP.stringValue = LblTxt("Name", nameP.stringValue);
+            EditorGUILayout.PropertyField(pp.FindPropertyRelative("projectBuilderId"), new GUIContent("Project Builder ID"));
+            EditorGUILayout.PropertyField(pp.FindPropertyRelative("nativeProfileGuid"), new GUIContent("Native Profile GUID"));
+            EditorGUILayout.PropertyField(pp.FindPropertyRelative("refuseExistingOutput"), new GUIContent("Refuse Existing Output"));
 
+            if (!profile.HasExternalOwner)
+            {
             string[] ssN = s.sceneSets.Select(x => x.setName).ToArray();
             DrawReferencePopup("Scene Set", ssP, ssN, 0);
 
             string[] dsN = s.scriptDefinitionSets.Select(x => x.setName).ToArray();
             DrawReferencePopup("Define Set", dsP, dsN, 1);
+            }
             GUILayout.Space(6);
 
             // Build folder with [?]
@@ -1565,6 +1571,11 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
             DrawPlatformSelector(platP);
             BuildTarget selPlat = (BuildTarget)platP.intValue;
             GUILayout.Space(4);
+            if (profile.HasExternalOwner)
+            {
+                EditorGUILayout.LabelField("Build owner", preflight.Owner, EditorStyles.wordWrappedMiniLabel);
+                return;
+            }
 
             // General
             EditorGUILayout.LabelField("General", EditorStyles.boldLabel);

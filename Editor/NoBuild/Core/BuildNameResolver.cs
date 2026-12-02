@@ -112,6 +112,8 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
             Resolvers["date"]     = (_, _) => DateTime.Now.ToString("yyyy-MM-dd");
             Resolvers["time"]     = (_, _) => DateTime.Now.ToString("HHmmss");
             Resolvers["datetime"] = (_, _) => DateTime.Now.ToString("yyyy-MM-dd_HHmmss");
+            Resolvers["datetime-minute"] = (profile, _) => (profile?.resolutionTime ?? DateTime.Now)
+                .ToString("yyMMdd-HHmm", System.Globalization.CultureInfo.InvariantCulture);
 
             // ── Folder paths ──────────────────
             Resolvers["project-root"] = (_, _) =>
@@ -172,6 +174,10 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
             return PlaceholderRegex.Replace(template, match =>
             {
                 string key = match.Groups[1].Value.Trim();
+                DateTime clock = profile?.resolutionTime ?? DateTime.Now;
+                if (key.Equals("date", StringComparison.OrdinalIgnoreCase)) return clock.ToString("yyyy-MM-dd");
+                if (key.Equals("time", StringComparison.OrdinalIgnoreCase)) return clock.ToString("HHmmss");
+                if (key.Equals("datetime", StringComparison.OrdinalIgnoreCase)) return clock.ToString("yyyy-MM-dd_HHmmss");
 
                 // ── {flag-X} dynamic resolver ──
                 if (key.StartsWith("flag-",

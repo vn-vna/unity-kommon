@@ -6,6 +6,68 @@ namespace Com.Scheherazade.Common.NoBuild.Editor.Tests
 {
     public sealed class NoBuildCoreTests
     {
+        [TestCase(BuildTarget.WebGL)]
+        [TestCase(BuildTarget.StandaloneWindows64)]
+        [TestCase(BuildTarget.iOS)]
+        [TestCase(BuildTarget.NoTarget)]
+        public void AndroidTargetReadiness_RejectsOtherActiveTargets(BuildTarget activeTarget)
+        {
+            string error = BuildPreflight.GetAndroidTargetReadinessError(BuildTarget.Android, activeTarget);
+            Assert.That(error, Does.Contain("classic Android"));
+            Assert.That(error, Does.Contain("finish compilation"));
+            Assert.That(error, Does.Contain("APK, AAB or an exported project"));
+        }
+
+        [Test]
+        public void AndroidTargetReadiness_AcceptsActiveAndroid()
+        {
+            Assert.That(BuildPreflight.GetAndroidTargetReadinessError(BuildTarget.Android, BuildTarget.Android), Is.Null);
+        }
+
+        [TestCase(BuildTarget.WebGL)]
+        [TestCase(BuildTarget.StandaloneWindows64)]
+        [TestCase(BuildTarget.iOS)]
+        public void AndroidTargetReadiness_DoesNotChangeOtherPlatformPolicies(BuildTarget requestedTarget)
+        {
+            Assert.That(BuildPreflight.GetAndroidTargetReadinessError(requestedTarget, BuildTarget.Android), Is.Null);
+        }
+
+        [Test]
+        public void MinuteToken_UsesInvariantPinnedClock()
+        {
+            var profile = new BuildProfile { resolutionTime = new System.DateTime(2026, 12, 1, 9, 7, 59) };
+            Assert.That(BuildNameResolver.Resolve("{datetime-minute}/{datetime-minute}", profile, null),
+                Is.EqualTo("261201-0907/261201-0907"));
+        }
+
+        [Test]
+        public void ExternalOwnerFields_SurviveJsonSnapshot()
+        {
+            var profile = new BuildProfile { nativeProfileGuid = "native-guid", refuseExistingOutput = true };
+            var copy = UnityEngine.JsonUtility.FromJson<BuildProfile>(UnityEngine.JsonUtility.ToJson(profile));
+            Assert.That(copy.nativeProfileGuid, Is.EqualTo("native-guid"));
+            Assert.That(copy.refuseExistingOutput, Is.True);
+            Assert.That(copy.HasExternalOwner, Is.True);
+        }
+
+        [Test]
+        public void MissingProjectBuilder_FailsClosed()
+        {
+            var preview = NoBuildProjectBuilders.Inspect("missing-" + System.Guid.NewGuid(), "unused");
+            Assert.That(preview.Errors, Has.Length.EqualTo(1));
+        }
+
+        [Test]
+        public void OutputExtensions_PreserveAndroidAndWebGL()
+        {
+            var config = new BuildConfiguration { platform = BuildTarget.Android };
+            Assert.That(BuildPreflight.GetExtension(config), Is.EqualTo(".apk"));
+            config.androidBuildAppBundle = true;
+            Assert.That(BuildPreflight.GetExtension(config), Is.EqualTo(".aab"));
+            config.platform = BuildTarget.WebGL;
+            Assert.That(BuildPreflight.GetExtension(config), Is.Empty);
+        }
+
         private string _bundleVersion;
         private int _androidBundleVersionCode;
         private string _iosBuildNumber;

@@ -27,6 +27,7 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
 
         public static event Action<BuildProfile, BuildReport> BuildCompleted;
         public static event Action<BuildProfile, string> BuildFailed;
+        internal static string LastOutputPath { get; private set; }
 
         // ══════════════════════════════════════════════════
         // ── Public Methods
@@ -59,8 +60,16 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
                 return null;
             }
 
+            var source = profile;
+            profile = JsonUtility.FromJson<BuildProfile>(JsonUtility.ToJson(source));
+            profile.confirmedOutputPath = source.confirmedOutputPath;
+            profile.confirmedContext = source.confirmedContext;
             // ── Validate ──────────────────────
             BuildPreflightResult preflight = BuildPreflight.Evaluate(profile, settings);
+            LastOutputPath = null;
+            if (outputPath != null && (profile.HasExternalOwner || profile.refuseExistingOutput)
+                && !string.Equals(Path.GetFullPath(outputPath), preflight.OutputPath, StringComparison.Ordinal))
+                preflight.Errors.Add("Protected builds cannot override the confirmed output path.");
             string validationError = preflight.Errors.FirstOrDefault()
                 ?? (preflight.IsRefreshingGit ? "Wait for Git metadata to refresh, then start the build again." : null);
             if (validationError != null)
@@ -73,6 +82,33 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
                 return null;
             }
 
+            if (profile.HasExternalOwner)
+            {
+                try
+                {
+                    var report = !string.IsNullOrWhiteSpace(profile.projectBuilderId)
+                        ? NoBuildProjectBuilders.Build(profile.projectBuilderId, preflight.OutputPath)
+                        : BuildPipeline.BuildPlayer(new BuildPlayerWithProfileOptions
+                        {
+                            buildProfile = BuildPreflight.LoadNative(profile),
+                            locationPathName = preflight.OutputPath,
+                            options = BuildOptions.None
+                        });
+                    if (report == null || report.summary.result != BuildResult.Succeeded)
+                        throw new InvalidOperationException("Build owner did not report success.");
+                    LastOutputPath = preflight.OutputPath;
+                    BuildCompleted?.Invoke(profile, report);
+                    return report;
+                }
+                catch (Exception exception)
+                {
+                    FireFailed(profile, exception.Message);
+                    return null;
+                }
+            }
+
+            profile.confirmedOutputPath ??= preflight.OutputPath;
+            profile.confirmedContext ??= preflight.Context(profile);
             BuildConfiguration config =
                 profile.buildConfiguration;
             BuildTarget buildTarget = config.platform;
@@ -173,6 +209,12 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
                 }
 
                 string resolvedOutputPath = outputPath ?? preflight.OutputPath;
+                var committed = BuildPreflight.Evaluate(profile, settings);
+                if (!committed.CanBuild || committed.Context(profile) != preflight.Context(profile))
+                    throw new InvalidOperationException("Build context changed. Confirm the build again.");
+                if (profile.refuseExistingOutput && (File.Exists(resolvedOutputPath) || Directory.Exists(resolvedOutputPath)))
+                    throw new IOException("Refusing to overwrite existing output.");
+                LastOutputPath = resolvedOutputPath;
 
                 // Ensure output directory exists
                 string outputDir =
@@ -524,7 +566,8 @@ namespace Com.Scheherazade.Common.NoBuild.Editor
             BuildTargetGroup targetGroup
         )
         {
-            PlayerSettings.SetScriptingBackend(namedTarget, config.scriptingBackend);
+            PlayerSettings.SetScriptingBackend(namedTarget, config.platform == BuildTarget.WebGL
+                ? ScriptingImplementation.IL2CPP : config.scriptingBackend);
             PlayerSettings.SetIl2CppCodeGeneration(namedTarget, config.il2CppCodeGeneration);
             PlayerSettings.SetManagedStrippingLevel(namedTarget, config.strippingLevel);
             PlayerSettings.stripEngineCode = config.stripEngineCode;
