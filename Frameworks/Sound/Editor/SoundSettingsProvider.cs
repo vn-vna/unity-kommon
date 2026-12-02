@@ -1,4 +1,4 @@
-﻿﻿using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -93,7 +93,7 @@ namespace Com.Scheherazade.Common.Sound.Editor
         public static SettingsProvider CreateSettingsProvider()
         {
             return new SoundSettingsProvider(
-                "Project/Frameworks/Sounds",
+                "Project/Framework/Sounds",
                 SettingsScope.Project,
                 new[] { "sound", "sfx", "bgm", "music", "audio", "volume" }
             );

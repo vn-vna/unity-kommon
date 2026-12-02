@@ -1,0 +1,6 @@
+{
+    "name": "Com.Scheherazade.Achievement",
+    "references": ["Com.Scheherazade.Common"],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_ACHIEVEMENT"],
+    "autoReferenced": true
+}

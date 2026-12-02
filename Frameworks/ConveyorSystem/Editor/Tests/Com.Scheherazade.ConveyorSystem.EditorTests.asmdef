@@ -3,6 +3,6 @@
     "references": ["Com.Scheherazade.ConveyorSystem", "Com.Scheherazade.ConveyorSystem.Editor"],
     "includePlatforms": ["Editor"],
     "autoReferenced": false,
-    "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+    "defineConstraints": ["UNITY_INCLUDE_TESTS", "!SCHEHERAZADE_DISABLE_CONVEYOR_SYSTEM"],
     "optionalUnityReferences": ["TestAssemblies"]
 }

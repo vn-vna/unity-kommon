@@ -62,7 +62,7 @@ namespace Com.Scheherazade.Common.Achievement.Editor
         public static SettingsProvider CreateSettingsProvider()
         {
             return new AchievementSettingsProvider(
-                "Project/Frameworks/Achievements",
+                "Project/Framework/Achievements",
                 SettingsScope.Project,
                 new[]
                 {

@@ -1,0 +1,8 @@
+{
+    "name": "Com.Scheherazade.FrameworkSettings.EditorTests",
+    "references": ["Com.Scheherazade.FrameworkSettings.Editor"],
+    "includePlatforms": ["Editor"],
+    "optionalUnityReferences": ["TestAssemblies"],
+    "autoReferenced": false,
+    "defineConstraints": ["UNITY_INCLUDE_TESTS"]
+}

@@ -2,7 +2,6 @@
     "name": "Com.Scheherazade.PuzzleLevels.Editor.Validation",
     "rootNamespace": "Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor.Validation",
     "references": [
-        "Com.Scheherazade.PuzzleLevels",
         "Com.Scheherazade.Common"
     ],
     "includePlatforms": [

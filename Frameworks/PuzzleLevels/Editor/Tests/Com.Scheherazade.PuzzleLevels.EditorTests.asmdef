@@ -1,5 +1,6 @@
 {
   "name": "Com.Scheherazade.PuzzleLevels.EditorTests",
+  "defineConstraints": ["!SCHEHERAZADE_DISABLE_PUZZLE_LEVELS"],
   "rootNamespace": "Com.Scheherazade.Common.Frameworks.PuzzleLevels.Tests",
   "references": ["Com.Scheherazade.PuzzleLevels", "Com.Scheherazade.PuzzleLevels.Editor", "Com.Scheherazade.Common"],
   "includePlatforms": ["Editor"],

@@ -1,0 +1,7 @@
+{
+    "name": "Com.Scheherazade.Achievement.Editor",
+    "references": ["Com.Scheherazade.Achievement", "Com.Scheherazade.Common", "Com.Scheherazade.Editor"],
+    "includePlatforms": ["Editor"],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_ACHIEVEMENT"],
+    "autoReferenced": true
+}

@@ -12,7 +12,7 @@
   "overrideReferences": false,
   "precompiledReferences": [],
   "autoReferenced": true,
-  "defineConstraints": [],
+  "defineConstraints": ["!SCHEHERAZADE_DISABLE_DEBUG_CALLER"],
   "versionDefines": [],
   "noEngineReferences": false
 }

@@ -2,6 +2,6 @@
     "name": "Com.Scheherazade.ConveyorSystem.PlayModeTests",
     "references": ["Com.Scheherazade.ConveyorSystem"],
     "autoReferenced": false,
-    "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+    "defineConstraints": ["UNITY_INCLUDE_TESTS", "!SCHEHERAZADE_DISABLE_CONVEYOR_SYSTEM"],
     "optionalUnityReferences": ["TestAssemblies"]
 }

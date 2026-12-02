@@ -50,7 +50,7 @@ namespace Com.Scheherazade.Common.UserIdentity
 
         #region Bootstrap
 
-#if !CREATIVE_CORE_GAME
+#if !CREATIVE_CORE_GAME && !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
 #endif
         private static void Bootstrap()

@@ -68,7 +68,7 @@ namespace Com.Scheherazade.Common.UserIdentity.Editor
         public static SettingsProvider CreateSettingsProvider()
         {
             return new UserIdentitySettingsProvider(
-                "Project/Frameworks/User Identity",
+                "Project/Framework/User Identity",
                 SettingsScope.Project,
                 new[]
                 {

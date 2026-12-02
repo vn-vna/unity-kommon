@@ -11,7 +11,7 @@
     "overrideReferences": false,
     "precompiledReferences": [],
     "autoReferenced": true,
-    "defineConstraints": [],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_HAPTICS", "!SCHEHERAZADE_DISABLE_USER_INTERFACE"],
     "versionDefines": [],
     "noEngineReferences": false
 }

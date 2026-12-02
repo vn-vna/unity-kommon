@@ -1,5 +1,6 @@
 {
     "name": "Com.Scheherazade.ConveyorSystem.Editor",
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_CONVEYOR_SYSTEM"],
     "rootNamespace": "Com.Scheherazade.Common.Frameworks.ConveyorSystem.Editor",
     "references": ["Com.Scheherazade.ConveyorSystem"],
     "includePlatforms": ["Editor"],

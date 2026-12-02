@@ -16,7 +16,7 @@ namespace Com.Scheherazade.Common
         #endregion
 
         #region Public Methods
-#if !CREATIVE_CORE_GAME
+#if !CREATIVE_CORE_GAME && !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
 #endif
         private static void RegisterAllDefaultCommands()

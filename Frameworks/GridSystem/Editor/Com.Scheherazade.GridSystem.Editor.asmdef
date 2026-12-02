@@ -13,7 +13,7 @@
     "overrideReferences": false,
     "precompiledReferences": [],
     "autoReferenced": true,
-    "defineConstraints": [],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_GRID_SYSTEM"],
     "versionDefines": [],
     "noEngineReferences": false
 }

@@ -1,5 +1,6 @@
 {
     "name": "Com.Scheherazade.ConveyorSystem",
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_CONVEYOR_SYSTEM"],
     "rootNamespace": "Com.Scheherazade.Common.Frameworks.ConveyorSystem",
     "references": [],
     "autoReferenced": true,

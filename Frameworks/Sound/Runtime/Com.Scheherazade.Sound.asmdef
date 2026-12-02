@@ -10,7 +10,7 @@
     "overrideReferences": false,
     "precompiledReferences": [],
     "autoReferenced": true,
-    "defineConstraints": [],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_SOUND"],
     "versionDefines": [],
     "noEngineReferences": false
 }

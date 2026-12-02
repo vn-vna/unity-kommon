@@ -93,7 +93,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
         public static SettingsProvider CreateSettingsProvider()
         {
             return new ItemDatabaseSettingsProvider(
-                "Project/Frameworks/Item Database",
+                "Project/Framework/Item Database",
                 SettingsScope.Project,
                 new[]
                 {

@@ -75,7 +75,7 @@ namespace Com.Scheherazade.Common.Leaderboard.Editor
         public static SettingsProvider CreateSettingsProvider()
         {
             return new LeaderboardSettingsProvider(
-                "Project/Frameworks/Leaderboards",
+                "Project/Framework/Leaderboards",
                 SettingsScope.Project,
                 new[]
                 {

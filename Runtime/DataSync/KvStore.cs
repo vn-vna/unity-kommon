@@ -200,7 +200,7 @@ namespace Com.Scheherazade.Common.DataSync
 
         #region Bootstrap
 
-#if !CREATIVE_CORE_GAME
+#if !CREATIVE_CORE_GAME && !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(
             RuntimeInitializeLoadType.AfterSceneLoad)]
 #endif

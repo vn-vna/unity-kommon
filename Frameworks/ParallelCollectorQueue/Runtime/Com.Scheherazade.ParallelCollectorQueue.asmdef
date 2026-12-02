@@ -1,5 +1,6 @@
 {
     "name": "Com.Scheherazade.ParallelCollectorQueue",
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_PARALLEL_COLLECTOR_QUEUE"],
     "rootNamespace": "Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue",
     "references": [],
     "noEngineReferences": true,

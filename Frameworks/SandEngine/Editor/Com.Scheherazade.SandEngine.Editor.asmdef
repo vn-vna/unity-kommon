@@ -1,5 +1,6 @@
 {
     "name": "Com.Scheherazade.SandEngine.Editor",
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_GRID_SYSTEM", "!SCHEHERAZADE_DISABLE_SAND_ENGINE"],
     "rootNamespace": "Com.Scheherazade.Common.Frameworks.SandEngine.Editor",
     "references": ["Com.Scheherazade.SandEngine"],
     "includePlatforms": ["Editor"],

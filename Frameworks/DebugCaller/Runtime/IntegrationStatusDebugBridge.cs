@@ -22,7 +22,7 @@ namespace Com.Scheherazade.Common.DebugCaller
             _hasShownForCurrentRun = false;
         }
 
-#if !CREATIVE_CORE_GAME
+#if !CREATIVE_CORE_GAME && !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
 #endif
         private static void Initialize()

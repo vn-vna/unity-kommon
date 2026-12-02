@@ -40,7 +40,7 @@ namespace Com.Scheherazade.Editor
         public static SettingsProvider CreateSettingsProvider()
         {
             return new DirectCmdSettingsProvider(
-                "Project/Frameworks/Direct Command",
+                "Project/Framework/Direct Command",
                 SettingsScope.Project,
                 new[]
                 {
@@ -97,7 +97,7 @@ namespace Com.Scheherazade.Editor
         [MenuItem("Dev Menu/Tools/Direct Command")]
         private static void OpenSettings()
         {
-            SettingsService.OpenProjectSettings("Project/Frameworks/Direct Command");
+            SettingsService.OpenProjectSettings("Project/Framework/Direct Command");
         }
         #endregion
 

@@ -3,6 +3,6 @@
     "references": ["Com.Scheherazade.ParallelCollectorQueue"],
     "includePlatforms": ["Editor"],
     "autoReferenced": false,
-    "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+    "defineConstraints": ["UNITY_INCLUDE_TESTS", "!SCHEHERAZADE_DISABLE_PARALLEL_COLLECTOR_QUEUE"],
     "optionalUnityReferences": ["TestAssemblies"]
 }

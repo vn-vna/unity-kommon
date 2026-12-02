@@ -13,7 +13,7 @@
     "overrideReferences": false,
     "precompiledReferences": [],
     "autoReferenced": true,
-    "defineConstraints": [],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_USER_IDENTITY"],
     "versionDefines": [],
     "noEngineReferences": false
 }

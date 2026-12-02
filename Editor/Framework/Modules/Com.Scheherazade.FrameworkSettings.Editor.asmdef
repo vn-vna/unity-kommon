@@ -1,0 +1,7 @@
+{
+    "name": "Com.Scheherazade.FrameworkSettings.Editor",
+    "rootNamespace": "Com.Scheherazade.Common.Frameworks.Editor",
+    "references": [],
+    "includePlatforms": ["Editor"],
+    "autoReferenced": true
+}

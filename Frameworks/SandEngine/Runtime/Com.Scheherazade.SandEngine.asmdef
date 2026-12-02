@@ -1,5 +1,6 @@
 {
     "name": "Com.Scheherazade.SandEngine",
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_GRID_SYSTEM", "!SCHEHERAZADE_DISABLE_SAND_ENGINE"],
     "rootNamespace": "Com.Scheherazade.Common.Frameworks.SandEngine",
     "references": ["Com.Scheherazade.Common", "Com.Scheherazade.GridSystem", "Unity.Collections", "Unity.Burst"],
     "allowUnsafeCode": true,

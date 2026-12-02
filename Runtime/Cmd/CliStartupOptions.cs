@@ -20,7 +20,9 @@ namespace Com.Scheherazade.Common
 
         private readonly Dictionary<string, string> _options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+#if !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+#endif
         private static void CreateCliStartupOptions()
         {
 #if PLA_CREATIVE_BUILD
