@@ -139,7 +139,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             }
         }
 
-        public string GetCacheKey(IAsyncResourceId resourceId)
+        public virtual string GetCacheKey(IAsyncResourceId resourceId)
         {
             return resourceId is IReferenceTableAsyncResourceId referenceId
                 ? referenceId.GetResourceId(this)

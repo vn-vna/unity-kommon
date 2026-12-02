@@ -25,6 +25,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         IAsyncResourceInterpolationTagReceiver,
         IAsyncResourceDataTypePolicy,
         IAsyncResourceDataTypeResolver,
+        IAsyncResourceContentHashResolver,
+        IAsyncResourceProviderWrapper,
         IAsyncResourceInitializationStatus,
         IAsyncResourceReleaseProvider<ResourceType>
         where ResourceType : UnityEngine.Object
@@ -91,14 +93,20 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         public float ResourceLoadingTimeout => _timeout > 0f ? _timeout : 30f;
 
+        public ScriptableObject WrappedProviderAsset => _wrappedProviderAsset;
+
+        IAsyncResourceProvider IAsyncResourceProviderWrapper.ActiveWrappedProvider
+            => _wrappedProvider ?? _wrappedProviderAsset as IAsyncResourceProvider<ResourceType>;
+
         public IReadOnlyCollection<string> CatalogedIds
         {
             get
             {
+                AsyncResourceProviderGraph.Validate(this);
                 var ownIds = _catalogData?.CatalogedIds
                     ?? Array.Empty<string>();
 
-                if (_wrappedProvider is ICatalogAwareAsyncResourceProvider cp)
+                if (WrappedProvider is ICatalogAwareAsyncResourceProvider cp)
                 {
                     var merged = new HashSet<string>(ownIds);
                     merged.UnionWith(cp.CatalogedIds);
@@ -113,6 +121,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         {
             get
             {
+                AsyncResourceProviderGraph.Validate(this);
                 if (_wrappedProvider == null)
                 {
                     _wrappedProvider = _wrappedProviderAsset as IAsyncResourceProvider<ResourceType>;
@@ -248,6 +257,17 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         public void Initialize()
         {
             InitializationException = null;
+            try
+            {
+                AsyncResourceProviderGraph.Validate(this);
+            }
+            catch (InvalidOperationException exception)
+            {
+                IsInitialized = false;
+                InitializationException = exception;
+                return;
+            }
+
             int initializationGeneration;
             List<CacheEntry> entriesToRelease = new List<CacheEntry>();
             lock (_lock)
@@ -290,6 +310,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         private IEnumerator InitializeCoroutine(int initializationGeneration)
         {
+            AsyncResourceProviderGraph.Validate(this);
             IAsyncResourceProvider<ResourceType> wrappedProvider
                 = _wrappedProviderAsset as IAsyncResourceProvider<ResourceType>;
             if (wrappedProvider == null || ReferenceEquals(wrappedProvider, this))
@@ -443,6 +464,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         public DataType GetDataType(string resourceId)
         {
+            AsyncResourceProviderGraph.Validate(this);
             if (_catalogData != null && _catalogData.IsLoaded)
             {
                 DataType ownType = _catalogData.GetDataType(resourceId);
@@ -452,7 +474,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 }
             }
 
-            if (_wrappedProvider is ICatalogAwareAsyncResourceProvider cp)
+            if (WrappedProvider is ICatalogAwareAsyncResourceProvider cp)
             {
                 return cp.GetDataType(resourceId);
             }
@@ -650,11 +672,65 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 cacheKey = resourceId?.ResourceId;
             }
 
-            string contentHash = _catalogData?.GetContentHash(
-                resourceId?.ResourceId);
+            // Preserve established disk identities; wrapped catalog-backed providers
+            // already include their hash in their own key.
+            GetContentHash(resourceId);
+            string contentHash = _catalogData?.GetContentHash(resourceId?.ResourceId);
             return string.IsNullOrWhiteSpace(contentHash)
                 ? cacheKey
                 : $"{cacheKey ?? string.Empty}\n{contentHash}";
+        }
+
+        public string GetContentHash(IAsyncResourceId resourceId)
+        {
+            string ownHash = NormalizeContentHash(
+                _catalogData?.GetContentHash(resourceId?.ResourceId));
+            string wrappedHash = WrappedProvider is IAsyncResourceContentHashResolver resolver
+                ? NormalizeContentHash(resolver.GetContentHash(resourceId))
+                : null;
+            if (ownHash != null && wrappedHash != null
+                && !string.Equals(ownHash, wrappedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException(
+                    $"Cached and wrapped catalogs disagree on the content hash "
+                    + $"for '{resourceId?.ResourceId}'.");
+            }
+
+            return ownHash ?? wrappedHash;
+        }
+
+        private static string NormalizeContentHash(string hash)
+        {
+            if (string.IsNullOrWhiteSpace(hash))
+            {
+                return null;
+            }
+
+            string value = hash.Trim();
+            if (value.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            {
+                value = value.Substring("sha256:".Length).Trim();
+                if (value.Length == 0)
+                {
+                    throw new InvalidDataException("A declared SHA-256 hash cannot be empty.");
+                }
+            }
+
+            return value.ToLowerInvariant();
+        }
+
+        private void ValidateContentBytes(IAsyncResourceId id, byte[] bytes)
+        {
+            // Other resource types may re-encode their bytes (for example PNG).
+            if (typeof(ResourceType) == typeof(TextAsset)
+                && !CatalogContentHash.TryValidate(
+                    id?.ResourceId,
+                    bytes,
+                    GetContentHash(id),
+                    out Exception exception))
+            {
+                throw exception;
+            }
         }
 
         public void SetInterpolationTags(
@@ -690,6 +766,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         public IEnumerator InvalidateCatalogCoroutine(
             CatalogInvalidationMode mode)
         {
+            AsyncResourceProviderGraph.Validate(this);
             if (mode == CatalogInvalidationMode.Aggressive)
             {
                 ClearCache();
@@ -715,6 +792,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         public void ClearCache()
         {
+            AsyncResourceProviderGraph.Validate(this);
             List<CacheEntry> entriesToRelease = new List<CacheEntry>();
             lock (_lock)
             {
@@ -750,6 +828,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         public void ClearCache(string resourceId)
         {
+            AsyncResourceProviderGraph.Validate(this);
             string[] cacheKeys;
             List<CacheEntry> entriesToRelease = new List<CacheEntry>();
             lock (_lock)
@@ -997,6 +1076,32 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 && wrapperHandler.ResourceStatus == ResourceStatus.Loaded
                 && wrapperHandler.Resouce != null)
             {
+                Exception validationException = null;
+                try
+                {
+                    if (wrapperHandler.Resouce is TextAsset textAsset)
+                    {
+                        ValidateContentBytes(id, textAsset.bytes);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    validationException = exception;
+                }
+
+                if (validationException != null)
+                {
+                    ReleaseWrappedResource(
+                        wrapperHandler.Resouce,
+                        wrappedProvider as IAsyncResourceReleaseProvider<ResourceType>);
+                    HandleLoadCoroutineFailure(
+                        originalHandler,
+                        resourceId,
+                        requestGeneration,
+                        validationException);
+                    yield break;
+                }
+
                 bool isCurrentRequest = IsCurrentPendingRequest(
                     resourceId,
                     requestGeneration);
@@ -1614,6 +1719,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 byte[] resourceData = new byte[data.Length - 8];
                 Array.Copy(data, 8, resourceData, 0, resourceData.Length);
 
+                ValidateContentBytes(id, resourceData);
                 resource = ConvertFromBytes(resourceData);
                 return resource != null;
             }
@@ -1657,6 +1763,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                     return;
                 }
 
+                ValidateContentBytes(id, resourceData);
                 long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 byte[] timestampBytes = BitConverter.GetBytes(timestamp);
 

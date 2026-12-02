@@ -43,6 +43,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader.Editor.Tests
             Assert.That(result.Errors, Has.Some.Contains("must not contain"));
         }
 
+#if !SCHEHERAZADE_DISABLE_PUZZLE_LEVELS
         [Test]
         public void Validate_CreatesStableManifestHashForReorderedEntries()
         {
@@ -57,6 +58,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader.Editor.Tests
             Assert.That(second.IsValid, Is.True);
             Assert.That(second.ManifestHash, Is.EqualTo(first.ManifestHash));
         }
+#endif
 
         [Test]
         public void Validate_RejectsUnknownDataType()
@@ -74,6 +76,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader.Editor.Tests
             Assert.That(result.Errors, Has.Some.Contains("unsupported data type"));
         }
 
+#if !SCHEHERAZADE_DISABLE_PUZZLE_LEVELS
         [Test]
         public void Validate_RejectsInvalidPuzzleLevelContent()
         {
@@ -88,6 +91,19 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader.Editor.Tests
                 Has.Some.Contains("SANDSIM_LEVEL_DESERIALIZATION_FAILED")
             );
         }
+#else
+        [Test]
+        public void Validate_FailsExplicitlyWhenPuzzleLevelsIsDisabled()
+        {
+            _config.Entries.Add(CreateEntry("level_1", "Levels/level_1.json"));
+
+            CatalogValidationResult result = CatalogBuildUtility.Validate(_config);
+
+            Assert.That(result.IsValid, Is.False);
+            Assert.That(result.ValidEntries, Is.Empty);
+            Assert.That(result.Errors, Has.Some.Contains("PUZZLE_LEVELS_DISABLED"));
+        }
+#endif
 
         [Test]
         public void GetStaleRelativePaths_IncludesRemovedEntriesAndOldCatalog()

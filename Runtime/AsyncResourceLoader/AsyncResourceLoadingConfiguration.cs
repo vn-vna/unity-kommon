@@ -33,7 +33,9 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         internal string TickerGameObjectName => tickerGameObjectName;
         internal bool HideTickerGameObject => hideTickerGameObject;
 
+#if !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+#endif
         private static void Bootstrap()
         {
 #if PLA_CREATIVE_BUILD

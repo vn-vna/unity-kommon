@@ -33,7 +33,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader.Editor
         }
     }
 
-    public static class S3Uploader
+    public static partial class S3Uploader
     {
         private const string Algorithm = "AWS4-HMAC-SHA256";
         private const string ServiceName = "s3";

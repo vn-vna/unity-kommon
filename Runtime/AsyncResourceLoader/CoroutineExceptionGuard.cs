@@ -17,57 +17,65 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             Stack<IEnumerator> stack = new Stack<IEnumerator>();
             stack.Push(coroutine);
-            while (stack.Count > 0)
+            try
             {
-                IEnumerator currentCoroutine = stack.Peek();
-                Exception caughtException = null;
-                bool hasNext = false;
-                object current = null;
-                try
+                while (stack.Count > 0)
                 {
-                    hasNext = currentCoroutine.MoveNext();
-                    if (hasNext)
+                    IEnumerator currentCoroutine = stack.Peek();
+                    Exception caughtException = null;
+                    bool hasNext = false;
+                    object current = null;
+                    try
                     {
-                        current = currentCoroutine.Current;
+                        hasNext = currentCoroutine.MoveNext();
+                        if (hasNext)
+                        {
+                            current = currentCoroutine.Current;
+                        }
                     }
-                }
-                catch (Exception exception)
-                {
-                    caughtException = exception;
-                }
+                    catch (Exception exception)
+                    {
+                        caughtException = exception;
+                    }
 
-                if (caughtException != null)
-                {
-                    Exception combinedException = DisposeCoroutines(
-                        stack,
-                        caughtException);
-                    exceptionHandler?.Invoke(combinedException);
-                    yield break;
-                }
-
-                if (!hasNext)
-                {
-                    stack.Pop();
-                    Exception disposeException = TryDispose(currentCoroutine);
-                    if (disposeException != null)
+                    if (caughtException != null)
                     {
                         Exception combinedException = DisposeCoroutines(
                             stack,
-                            disposeException);
+                            caughtException);
                         exceptionHandler?.Invoke(combinedException);
                         yield break;
                     }
 
-                    continue;
-                }
+                    if (!hasNext)
+                    {
+                        stack.Pop();
+                        Exception disposeException = TryDispose(currentCoroutine);
+                        if (disposeException != null)
+                        {
+                            Exception combinedException = DisposeCoroutines(
+                                stack,
+                                disposeException);
+                            exceptionHandler?.Invoke(combinedException);
+                            yield break;
+                        }
 
-                if (current is IEnumerator nestedCoroutine)
-                {
-                    stack.Push(nestedCoroutine);
-                    continue;
-                }
+                        continue;
+                    }
 
-                yield return current;
+                    if (current is IEnumerator nestedCoroutine)
+                    {
+                        stack.Push(nestedCoroutine);
+                        continue;
+                    }
+
+                    yield return current;
+                }
+            }
+            finally
+            {
+                Exception cleanupException = DisposeCoroutines(stack, null);
+                if (cleanupException != null) exceptionHandler?.Invoke(cleanupException);
             }
         }
 
@@ -75,10 +83,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             Stack<IEnumerator> stack,
             Exception primaryException)
         {
-            List<Exception> exceptions = new List<Exception>
-            {
-                primaryException
-            };
+            List<Exception> exceptions = new List<Exception>();
+            if (primaryException != null) exceptions.Add(primaryException);
             while (stack.Count > 0)
             {
                 Exception disposeException = TryDispose(stack.Pop());
@@ -88,7 +94,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 }
             }
 
-            return exceptions.Count == 1
+            return exceptions.Count == 0 ? null : exceptions.Count == 1
                 ? exceptions[0]
                 : new AggregateException(
                     "Coroutine execution and cleanup both failed.",

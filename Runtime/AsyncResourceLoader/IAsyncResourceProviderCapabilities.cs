@@ -21,6 +21,17 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         string GetCacheKey(IAsyncResourceId resourceId);
     }
 
+    public interface IAsyncResourceContentHashResolver
+    {
+        string GetContentHash(IAsyncResourceId resourceId);
+    }
+
+    public interface IAsyncResourceProviderWrapper
+    {
+        UnityEngine.ScriptableObject WrappedProviderAsset { get; }
+        IAsyncResourceProvider ActiveWrappedProvider { get; }
+    }
+
     public interface IAsyncResourceInitializationStatus
     {
         System.Exception InitializationException { get; }

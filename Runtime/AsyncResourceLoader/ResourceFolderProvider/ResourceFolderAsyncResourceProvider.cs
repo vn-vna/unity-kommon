@@ -20,6 +20,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         IInvalidatableCatalog,
         IAsyncResourceCacheKeyProvider,
         IAsyncResourceDataTypeResolver,
+        IAsyncResourceContentHashResolver,
         IAsyncResourceInitializationStatus
         where ResourceType : UnityEngine.Object
     {
@@ -215,6 +216,11 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         public DataType GetDataType(IAsyncResourceId resourceId)
         {
             return GetDataType(resourceId?.ResourceId);
+        }
+
+        public string GetContentHash(IAsyncResourceId resourceId)
+        {
+            return _catalogData?.GetContentHash(resourceId?.ResourceId);
         }
 
         public string GetCacheKey(IAsyncResourceId resourceId)

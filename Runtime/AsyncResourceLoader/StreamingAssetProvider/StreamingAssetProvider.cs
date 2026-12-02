@@ -22,6 +22,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         IInvalidatableCatalog,
         IAsyncResourceCacheKeyProvider,
         IAsyncResourceDataTypeResolver,
+        IAsyncResourceContentHashResolver,
+        IAsyncResourceInterpolationTagReceiver,
         IAsyncResourceInitializationStatus,
         IAsyncResourceReleaseProvider<ResourceType>
         where ResourceType : UnityEngine.Object
@@ -31,6 +33,10 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         public bool IsInitialized { get; private set; }
         public Exception InitializationException { get; private set; }
         public string SubFolder => subFolder;
+        public bool CatalogEnabled => UseCatalog;
+        public string CatalogFileName => _catalogConfig.CatalogFileName;
+        public bool UseCatalogPaths => useCatalogPaths;
+        public int ResourceByteLimit => MaximumResourceBytes;
 
         [SerializeField]
         [Tooltip("Subfolder relative to Application.streamingAssetsPath. "
@@ -50,9 +56,15 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             + "within this duration.")]
         private float requestTimeout = 15f;
 
+        [SerializeField, Min(1), Tooltip("Maximum accepted resource bytes. Existing providers default to the managed array limit.")]
+        private int maximumResourceBytes = int.MaxValue;
+
         [SerializeField]
         [Tooltip("When enabled, loads a catalog JSON file to determine which resources this provider can serve.")]
         private CatalogConfig _catalogConfig = new CatalogConfig();
+
+        [SerializeField, Tooltip("Use catalogue paths instead of the resource ID's configured path template. Disable to use a catalogue for inventory/type/hash only.")]
+        private bool useCatalogPaths = true;
 
         private CatalogData _catalogData;
         private readonly object _operationLock = new object();
@@ -60,14 +72,20 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             _activeHandlers
                 = new HashSet<ResourceLoadingHandler<ResourceType>>();
         private int _operationGeneration;
+        private IReadOnlyDictionary<string, string> _catalogTags;
+        private bool _initializationStarted;
 
         /// <summary>
         /// Override to convert raw bytes into the target resource type.
         /// </summary>
         protected abstract ResourceType ConvertResource(byte[] data);
 
+        protected virtual bool UseCatalog => _catalogConfig.UseCatalog;
+        protected virtual int MaximumResourceBytes => maximumResourceBytes > 0 ? maximumResourceBytes : int.MaxValue;
+
         public virtual void Initialize()
         {
+            _initializationStarted = true;
             int operationGeneration = AdvanceOperationGeneration(
                 "StreamingAsset provider was reinitialized.");
             IsInitialized = false;
@@ -92,11 +110,11 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         private IEnumerator InitializeCoroutine(int operationGeneration)
         {
             CatalogData catalogData = new CatalogData();
-            if (_catalogConfig.UseCatalog
+            if (UseCatalog
                 && !string.IsNullOrEmpty(_catalogConfig.CatalogFileName))
             {
                 yield return catalogData.LoadFromStreamingAssetsCoroutine(
-                    _catalogConfig.CatalogFileName);
+                    ResolveCatalogFileName());
                 catalogData.ThrowIfFailed(
                     "StreamingAssets catalog initialization failed.");
             }
@@ -237,15 +255,51 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 return _catalogData.HasResource(resourceId.ResourceId);
             }
 
-            return true;
+            return !UseCatalog;
         }
 
         public DataType GetDataType(string resourceId) =>
             _catalogData?.GetDataType(resourceId) ?? DataType.Unknown;
 
-        public DataType GetDataType(IAsyncResourceId resourceId)
+        public virtual DataType GetDataType(IAsyncResourceId resourceId)
         {
             return GetDataType(resourceId?.ResourceId);
+        }
+
+        public string GetContentHash(IAsyncResourceId resourceId)
+        {
+            return _catalogData?.GetContentHash(resourceId?.ResourceId);
+        }
+
+        public void SetInterpolationTags(IReadOnlyDictionary<string, string> tags)
+        {
+            bool changed = (_catalogTags?.Count ?? 0) != (tags?.Count ?? 0);
+            if (!changed && tags != null)
+            {
+                foreach (var pair in tags)
+                    if (_catalogTags == null || !_catalogTags.TryGetValue(pair.Key, out string value) || value != pair.Value) { changed = true; break; }
+            }
+            var snapshot = new Dictionary<string, string>();
+            if (tags != null)
+                foreach (var pair in tags) snapshot[pair.Key] = pair.Value;
+            _catalogTags = snapshot;
+            if (changed && _initializationStarted && UseCatalog)
+            {
+                AdvanceOperationGeneration("StreamingAssets catalogue tags changed.");
+                _catalogData = null;
+                IsInitialized = false;
+                InitializationException = null;
+            }
+        }
+
+        private string ResolveCatalogFileName()
+        {
+            string path = _catalogConfig.CatalogFileName;
+            if (_catalogTags != null)
+                foreach (var tag in _catalogTags) path = path.Replace("{" + tag.Key + "}", tag.Value ?? string.Empty);
+            if (path.IndexOf('{') >= 0 || path.IndexOf('}') >= 0)
+                throw new FormatException("StreamingAssets catalogue contains an unresolved tag: " + path);
+            return path;
         }
 
         public string GetCacheKey(IAsyncResourceId resourceId)
@@ -283,13 +337,16 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         {
             int operationGeneration = AdvanceOperationGeneration(
                 "StreamingAsset catalog was invalidated.");
+            IsInitialized = false;
+            InitializationException = null;
+            _catalogData = null;
             CatalogData catalogData = new CatalogData();
 
-            if (_catalogConfig.UseCatalog
+            if (UseCatalog
                 && !string.IsNullOrEmpty(_catalogConfig.CatalogFileName))
             {
                 yield return catalogData.LoadFromStreamingAssetsCoroutine(
-                    _catalogConfig.CatalogFileName);
+                    ResolveCatalogFileName());
                 catalogData.ThrowIfFailed(
                     "StreamingAssets catalog refresh failed.");
             }
@@ -300,6 +357,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             }
 
             _catalogData = catalogData;
+            IsInitialized = true;
         }
 
         public virtual void ReleaseResource(ResourceType resource)
@@ -351,7 +409,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             ResourceLoadingHandler<ResourceType> handler,
             int operationGeneration)
         {
-            using UnityWebRequest webRequest = UnityWebRequest.Get(fullPath);
+            string requestUrl = RequiresUnityWebRequest(fullPath) ? fullPath : new Uri(Path.GetFullPath(fullPath)).AbsoluteUri;
+            using UnityWebRequest webRequest = UnityWebRequest.Get(requestUrl);
             webRequest.downloadHandler = new DownloadHandlerBuffer();
 
             UnityWebRequestAsyncOperation operation =
@@ -361,6 +420,11 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             while (!operation.isDone)
             {
+                if (webRequest.downloadedBytes > (ulong)MaximumResourceBytes)
+                {
+                    webRequest.Abort();
+                    throw new InvalidDataException("StreamingAsset exceeds the provider byte limit.");
+                }
                 if (handler.IsCancellationRequested
                     || !IsCurrentOperationGeneration(operationGeneration))
                 {
@@ -396,6 +460,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             if (webRequest.result == UnityWebRequest.Result.Success)
             {
                 byte[] data = webRequest.downloadHandler.data;
+                if (data == null || data.Length > MaximumResourceBytes)
+                    throw new InvalidDataException("StreamingAsset is empty or exceeds the provider byte limit.");
 
                 if (!TryValidateContentHash(
                         resourceId,
@@ -477,7 +543,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             }
         }
 
-        private string BuildBasePath()
+        protected virtual string BuildBasePath()
         {
             string basePath = Application.streamingAssetsPath;
             if (string.IsNullOrEmpty(subFolder))
@@ -511,6 +577,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         private void OnDisable()
         {
+            _initializationStarted = false;
             AdvanceOperationGeneration(
                 "StreamingAsset provider was disabled.");
             IsInitialized = false;
@@ -589,20 +656,22 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 exception);
         }
 
-        private static void HandleCatalogInvalidationFailure(
+        private void HandleCatalogInvalidationFailure(
             Exception exception)
         {
+            InitializationException = exception;
+            IsInitialized = false;
             QuickLog.Error<StreamingAssetProvider<ResourceType>>(
                 "StreamingAssets catalog invalidation failed: {0}",
                 exception);
         }
 
-        private string ResolveRelativePath(
+        protected virtual string ResolveRelativePath(
             IAsyncResourceId resourceId,
             IStreamingAssetId streamingId)
         {
-            string catalogPath = _catalogData?.GetRelativePath(
-                resourceId?.ResourceId);
+            string catalogPath = useCatalogPaths ? _catalogData?.GetRelativePath(
+                resourceId?.ResourceId) : null;
             return string.IsNullOrWhiteSpace(catalogPath)
                 ? streamingId.GetFilePath(this)
                 : catalogPath;

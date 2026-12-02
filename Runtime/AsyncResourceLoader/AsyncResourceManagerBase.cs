@@ -26,6 +26,66 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         private ScriptableObject[] initialProviders;
 
         private List<IAsyncResourceProvider<ResourceType>> _providers;
+        private IAsyncResourceProvider<ResourceType>[] _runtimeProviders;
+        private int _operationGeneration;
+        private bool _isActive;
+        private readonly Dictionary<ResourceLoadingHandler<ResourceType>, ProviderAttempt>
+            _activeLoads = new Dictionary<ResourceLoadingHandler<ResourceType>, ProviderAttempt>();
+
+        private sealed class ProviderAttempt
+        {
+            public IAsyncResourceProvider<ResourceType> Provider;
+            public ResourceLoadingHandler<ResourceType> Handler;
+            public bool ResultClaimed;
+
+            public void ReleaseUnclaimedResult()
+            {
+                if (ResultClaimed) return;
+                ResultClaimed = true;
+                ReleaseProviderResource(Provider, Handler?.Resouce);
+            }
+        }
+
+        protected virtual bool CanLoadResources => _isActive;
+
+        /// <summary>Cold-path diagnostics/policy validation. Cannot mutate the active provider chain.</summary>
+        public IReadOnlyList<IAsyncResourceProvider<ResourceType>> GetProviderSnapshot()
+            => Array.AsReadOnly(_providers?.ToArray() ?? Array.Empty<IAsyncResourceProvider<ResourceType>>());
+
+        public bool HasRuntimeProviderOverride => _runtimeProviders != null;
+        public long RuntimeProviderRevision { get; private set; }
+
+        /// <summary>Temporarily replaces the chain without editing serialized provider assets. Reset retains this override.</summary>
+        public void SetRuntimeProviders(IReadOnlyList<IAsyncResourceProvider<ResourceType>> providers)
+        {
+            if (providers == null || providers.Count == 0)
+                throw new ArgumentException("Supply at least one runtime provider.", nameof(providers));
+            var snapshot = new IAsyncResourceProvider<ResourceType>[providers.Count];
+            for (int index = 0; index < snapshot.Length; index++)
+            {
+                var provider = providers[index];
+                if (provider == null || (provider is UnityEngine.Object asset && !asset))
+                    throw new ArgumentException("Runtime providers cannot contain null or destroyed assets.", nameof(providers));
+                for (int previous = 0; previous < index; previous++)
+                {
+                    if (ReferenceEquals(snapshot[previous], provider))
+                        throw new ArgumentException("Runtime providers must be unique.", nameof(providers));
+                }
+                snapshot[index] = provider;
+            }
+            _runtimeProviders = snapshot;
+            RuntimeProviderRevision++;
+            Reset();
+        }
+
+        /// <summary>Cancels outstanding requests and restores the serialized provider chain.</summary>
+        public void ClearRuntimeProviders()
+        {
+            if (_runtimeProviders == null) return;
+            _runtimeProviders = null;
+            RuntimeProviderRevision++;
+            Reset();
+        }
 
         protected IReadOnlyList<IAsyncResourceProvider<ResourceType>> Providers
         {
@@ -38,6 +98,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         public void Initialize(float timeout = DefaultProviderTimeoutSeconds)
         {
+            if (!CanLoadResources) return;
             if (Status == ResourceManagerStatus.Initialized
                 || Status == ResourceManagerStatus.Initializing)
             {
@@ -66,6 +127,10 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             float timeout = DefaultProviderTimeoutSeconds)
         {
             timeout = NormalizeTimeout(timeout);
+            if (!CanLoadResources)
+            {
+                yield break;
+            }
             if (Status == ResourceManagerStatus.Initialized)
             {
                 yield break;
@@ -88,6 +153,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             InitializationException = null;
             Status = ResourceManagerStatus.Initializing;
+            int generation = _operationGeneration;
 
             if (_providers.Count == 0)
             {
@@ -96,11 +162,33 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 yield break;
             }
 
+            try
+            {
+                yield return RunGuardedCoroutine(
+                    InitializeProvidersCoroutine(timeout, generation),
+                    exception =>
+                    {
+                        if (generation == _operationGeneration) FailInitialization(exception);
+                    });
+            }
+            finally
+            {
+                if (generation == _operationGeneration && Status == ResourceManagerStatus.Initializing)
+                {
+                    Status = ResourceManagerStatus.Uninitialized;
+                    InitializationException = new OperationCanceledException("Resource manager initialization was interrupted.");
+                }
+            }
+        }
+
+        private IEnumerator InitializeProvidersCoroutine(float timeout, int generation)
+        {
             List<Exception> errors = new List<Exception>();
             int initializedProviderCount = 0;
-
-            foreach (IAsyncResourceProvider<ResourceType> provider in _providers)
+            IAsyncResourceProvider<ResourceType>[] providers = _providers.ToArray();
+            foreach (IAsyncResourceProvider<ResourceType> provider in providers)
             {
+                if (generation != _operationGeneration || !CanLoadResources) yield break;
                 if (provider == null) continue;
 
                 QuickLog.Debug<AsyncResourceManagerBase<SelfType, ResourceType>>(
@@ -124,8 +212,11 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                     && GetInitializationException(provider) == null
                     && !HasTimedOut(startTime, timeout))
                 {
+                    if (generation != _operationGeneration || !CanLoadResources) yield break;
                     yield return null;
                 }
+
+                if (generation != _operationGeneration || !CanLoadResources) yield break;
 
                 if (!provider.IsInitialized)
                 {
@@ -175,7 +266,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             QuickLog.Info<AsyncResourceManagerBase<SelfType, ResourceType>>(
                 "Resource manager initialized with {0}/{1} provider(s).",
                 initializedProviderCount,
-                _providers.Count
+                providers.Length
             );
         }
 
@@ -261,11 +352,18 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         public void Reset()
         {
+            CancelResourceLoads();
             HandleResetting();
             Status = ResourceManagerStatus.Uninitialized;
             InitializationException = null;
 
             _providers = new List<IAsyncResourceProvider<ResourceType>>();
+
+            if (_runtimeProviders != null)
+            {
+                foreach (var provider in _runtimeProviders) InsertProvider(provider);
+                return;
+            }
 
             if (initialProviders == null)
             {
@@ -279,10 +377,32 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                     continue;
                 }
 
-                _providers.Add(provider);
+                InsertProvider(provider);
+            }
+        }
+
+        private void InsertProvider(IAsyncResourceProvider<ResourceType> provider)
+        {
+            if (_providers.Contains(provider)) return;
+            int index = _providers.FindIndex(existing => existing.Priority > provider.Priority);
+            if (index < 0) _providers.Add(provider);
+            else _providers.Insert(index, provider);
+        }
+
+        protected void CancelResourceLoads()
+        {
+            unchecked { _operationGeneration++; }
+            foreach (var load in _activeLoads)
+            {
+                load.Key.Cancel();
+                load.Value.Handler?.Cancel();
             }
 
-            _providers.Sort(CompareAsyncResourceProvider);
+            _activeLoads.Clear();
+            if (Status == ResourceManagerStatus.Initializing)
+            {
+                Status = ResourceManagerStatus.Uninitialized;
+            }
         }
 
         protected virtual void HandleResetting()
@@ -291,15 +411,48 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         protected override void OnEnable()
         {
+            _isActive = true;
             base.OnEnable();
             Reset();
         }
 
-        private IEnumerator PerformLoadResourceCoroutine(
+        protected override void OnDisable()
+        {
+            _isActive = false;
+            CancelResourceLoads();
+            HandleResetting();
+            Status = ResourceManagerStatus.Uninitialized;
+            base.OnDisable();
+        }
+
+        protected virtual Exception ValidateLoadedResource(
+            IAsyncResourceId id, ResourceType resource, IAsyncResourceProvider provider) => null;
+
+        protected IEnumerator PerformLoadResourceCoroutine(
             IAsyncResourceId id,
-            ResourceLoadingHandler<ResourceType> handler
+            ResourceLoadingHandler<ResourceType> handler,
+            Func<bool> cancellationRequested = null
         )
         {
+            return RunLoadResourceCoroutine(id, handler, _operationGeneration, cancellationRequested);
+        }
+
+        private IEnumerator RunLoadResourceCoroutine(
+            IAsyncResourceId id,
+            ResourceLoadingHandler<ResourceType> handler,
+            int generation,
+            Func<bool> cancellationRequested
+        )
+        {
+            bool IsCanceled() => generation != _operationGeneration || !CanLoadResources
+                || handler.IsCancellationRequested || (cancellationRequested?.Invoke() ?? false);
+
+            if (IsCanceled())
+            {
+                handler.Cancel();
+                yield break;
+            }
+
             handler.LoadingStatus = LoadingStatus.Initiating;
             handler.ResourceStatus = ResourceStatus.Unknown;
 
@@ -323,13 +476,39 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 yield break;
             }
 
-            List<Exception> providerErrors = new List<Exception>();
+            var attempt = new ProviderAttempt();
+            _activeLoads[handler] = attempt;
+            try
+            {
+                yield return RunGuardedCoroutine(
+                    LoadProviderCascadeCoroutine(id, handler, IsCanceled, attempt),
+                    exception => FailHandler(handler, exception));
+            }
+            finally
+            {
+                if (attempt.Handler != null && !attempt.Handler.IsCompleted)
+                {
+                    attempt.Handler.Cancel();
+                }
+                _activeLoads.Remove(handler);
+                if (!handler.IsCompleted) handler.Cancel();
+                attempt.ReleaseUnclaimedResult();
+            }
+        }
 
-            foreach (IAsyncResourceProvider<ResourceType> provider in _providers)
+        private IEnumerator LoadProviderCascadeCoroutine(
+            IAsyncResourceId id,
+            ResourceLoadingHandler<ResourceType> handler,
+            Func<bool> isCanceled,
+            ProviderAttempt attempt)
+        {
+            List<Exception> providerErrors = new List<Exception>();
+            IAsyncResourceProvider<ResourceType>[] providers = _providers.ToArray();
+            foreach (IAsyncResourceProvider<ResourceType> provider in providers)
             {
                 if (provider == null) continue;
 
-                if (handler.IsCancellationRequested)
+                if (isCanceled())
                 {
                     handler.Cancel();
                     yield break;
@@ -353,6 +532,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
                 if (!canProvide)
                 {
+                    providerErrors.Add(new KeyNotFoundException(
+                        $"Provider '{provider.GetType().Name}' does not contain resource '{id.ResourceId}'."));
                     continue;
                 }
 
@@ -367,6 +548,10 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
                 ResourceLoadingHandler<ResourceType> providerResult =
                     new ResourceLoadingHandler<ResourceType>();
+                attempt.ReleaseUnclaimedResult();
+                attempt.Provider = provider;
+                attempt.Handler = providerResult;
+                attempt.ResultClaimed = false;
 
                 try
                 {
@@ -374,6 +559,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 }
                 catch (Exception exception)
                 {
+                    providerResult.Cancel();
+                    attempt.ReleaseUnclaimedResult();
                     providerErrors.Add(new InvalidOperationException(
                         $"Provider '{provider.GetType().Name}' threw while "
                         + $"loading '{id.ResourceId}'.",
@@ -386,7 +573,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 while (!providerResult.IsCompleted
                     && !HasTimedOut(startTime, providerTimeout))
                 {
-                    if (handler.IsCancellationRequested)
+                    if (isCanceled())
                     {
                         providerResult.Cancel();
                         handler.Cancel();
@@ -394,6 +581,14 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                     }
 
                     yield return null;
+                }
+
+                if (isCanceled())
+                {
+                    attempt.ReleaseUnclaimedResult();
+                    providerResult.Cancel();
+                    handler.Cancel();
+                    yield break;
                 }
 
                 if (providerResult.IsCompleted)
@@ -406,21 +601,37 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                                 id,
                                 out dataTypeException))
                         {
-                            ReleaseProviderResource(
-                                provider,
-                                providerResult.Resouce);
+                            attempt.ReleaseUnclaimedResult();
                             providerErrors.Add(dataTypeException);
                             continue;
                         }
 
+                        Exception validationError;
+                        try { validationError = ValidateLoadedResource(id, providerResult.Resouce, provider); }
+                        catch (Exception exception) { validationError = exception; }
+                        if (validationError != null)
+                        {
+                            attempt.ReleaseUnclaimedResult();
+                            providerErrors.Add(new InvalidOperationException(
+                                $"Provider '{provider.GetType().Name}' returned invalid content for '{id.ResourceId}'.",
+                                validationError));
+                            continue;
+                        }
+
+                        // CompleteHandler either transfers the lease or releases it on cancellation.
+                        attempt.ResultClaimed = true;
                         CompleteHandler(handler, providerResult, provider);
                         yield break;
                     }
 
                     if (providerResult.Exception != null)
                     {
-                        providerErrors.Add(providerResult.Exception);
+                        providerErrors.Add(new InvalidOperationException(
+                            $"Provider '{provider.GetType().Name}' failed loading '{id.ResourceId}'.",
+                            providerResult.Exception));
                     }
+                    else providerErrors.Add(new InvalidOperationException(
+                        $"Provider '{provider.GetType().Name}' returned {providerResult.ResourceStatus} without a resource for '{id.ResourceId}'."));
 
                     QuickLog.Debug<AsyncResourceManagerBase<SelfType, ResourceType>>(
                         "Provider '{0}' failed to load '{1}', trying next provider.",
@@ -445,27 +656,23 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             QuickLog.Error<AsyncResourceManagerBase<SelfType, ResourceType>>(
                 "All {0} provider(s) failed to load resource '{1}': Exception: {2}",
-                _providers.Count, id.ResourceId, handler.Exception
+                providers.Length, id.ResourceId, handler.Exception
             );
         }
 
-
-        private int CompareAsyncResourceProvider(
-            IAsyncResourceProvider asp1, IAsyncResourceProvider asp2
-        ) => asp1.Priority.CompareTo(asp2.Priority);
 
         private static float GetEffectiveProviderTimeout(
             IAsyncResourceProvider provider)
         {
             float timeout = provider.ResourceLoadingTimeout;
-            return timeout > 0f && !float.IsNaN(timeout)
+            return timeout > 0f && !float.IsNaN(timeout) && !float.IsInfinity(timeout)
                 ? timeout
                 : DefaultProviderTimeoutSeconds;
         }
 
         private static float NormalizeTimeout(float timeout)
         {
-            return timeout > 0f && !float.IsNaN(timeout)
+            return timeout > 0f && !float.IsNaN(timeout) && !float.IsInfinity(timeout)
                 ? timeout
                 : DefaultProviderTimeoutSeconds;
         }
@@ -522,9 +729,12 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             IEnumerator guarded = CoroutineExceptionGuard.Run(
                 coroutine,
                 exceptionHandler);
-            while (guarded.MoveNext())
+            using (guarded as IDisposable)
             {
-                yield return guarded.Current;
+                while (guarded.MoveNext())
+                {
+                    yield return guarded.Current;
+                }
             }
         }
 

@@ -385,6 +385,12 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader.Editor
             StagedCatalogEntry entry,
             string contentHash)
         {
+#if SCHEHERAZADE_DISABLE_PUZZLE_LEVELS
+            return CreateLevelValidationFailure(
+                "PUZZLE_LEVELS_DISABLED",
+                "Puzzle Levels is disabled. Enable it in Project Settings > Framework to validate level catalogs."
+            );
+#else
             byte[] content;
             try
             {
@@ -415,6 +421,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader.Editor
                 content
             );
             return PuzzleLevelValidationService.Validate(request);
+#endif
         }
 
         private static void AppendLevelValidationDiagnostics(

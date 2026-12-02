@@ -26,6 +26,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         IAsyncResourceCacheKeyProvider,
         IAsyncResourceInterpolationTagReceiver,
         IAsyncResourceDataTypeResolver,
+        IAsyncResourceContentHashResolver,
         IAsyncResourceInitializationStatus,
         IAsyncResourceReleaseProvider<ResourceType>
         where ResourceType : UnityEngine.Object
@@ -87,6 +88,14 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             + "false and TryLoadResource fails immediately.")]
         private bool _forceRequiredCatalog;
 
+        [SerializeField, Tooltip("Serve only IDs listed by a loaded catalogue, while allowing optional catalogue initialization in the background.")]
+        private bool catalogOnly;
+
+        [SerializeField, Tooltip("Use catalogue paths instead of the resource ID URL template. Disable for inventory/type/hash-only catalogues.")]
+        private bool useCatalogPaths = true;
+
+        [SerializeField, Min(1)] private int maximumResourceBytes = int.MaxValue;
+
         private volatile bool _isInitialized;
         private string _cachedDiskBasePath;
         private CatalogData _catalogData;
@@ -102,6 +111,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         private IReadOnlyDictionary<string, string> _catalogInterpolationTags;
         private uint _catalogGeneration;
         private UnityWebRequest _activeCatalogRequest;
+        private bool _catalogLoading;
+        private bool _initializationStarted;
 
         private class DownloadRequest
         {
@@ -136,23 +147,34 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         public CustomDownloadHeader[] Headers => headers;
         public string BaseUrl => AcquireBaseUrl();
         public string UrlFormat => _urlFormat;
+        public bool CatalogEnabled => _useCatalog;
+        public bool CatalogRequired => _forceRequiredCatalog;
+        public bool CatalogOnly => catalogOnly;
+        public bool UseCatalogPaths => useCatalogPaths;
+        public string CatalogFileName => _catalogFileName;
+        public bool CatalogLoaded => _catalogData?.IsLoaded == true;
+        public bool CatalogLoading => _catalogLoading;
+        public Exception LastCatalogException { get; private set; }
+        public int ResourceByteLimit => maximumResourceBytes > 0 ? maximumResourceBytes : int.MaxValue;
 
         protected abstract ResourceType ConvertResource(byte[] data);
 
         public virtual void Initialize()
         {
+            _initializationStarted = true;
             uint generation = ++_catalogGeneration;
             AbortActiveCatalogRequest();
             CancelAllRequests(new OperationCanceledException(
                 "Download provider was reinitialized."));
             _isInitialized = false;
             InitializationException = null;
+            LastCatalogException = null;
             _catalogData = new CatalogData();
             _cachedDiskBasePath = cacheBasePath == CacheBasePathType.PersistentDataPath
                 ? Application.persistentDataPath
                 : Application.temporaryCachePath;
 
-            if (_forceRequiredCatalog
+            if ((_forceRequiredCatalog || catalogOnly)
                 && (!_useCatalog || string.IsNullOrWhiteSpace(_catalogFileName)))
             {
                 HandleInitializationFailure(
@@ -166,6 +188,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             if (_useCatalog && !string.IsNullOrEmpty(_catalogFileName))
             {
                 string catalogUrl = ResolveCatalogUrl(_catalogFileName, BaseUrl);
+                _catalogLoading = true;
                 QuickLog.Debug<DownloadableResourceProvider<ResourceType>>(
                     "Catalog load dispatched [gen={0}] URL: {1}",
                     generation, catalogUrl
@@ -223,7 +246,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 return;
             }
 
-            if (_forceRequiredCatalog
+            if ((_forceRequiredCatalog || catalogOnly)
                 && (_catalogData == null || !_catalogData.IsLoaded))
             {
                 handler.LoadingStatus = LoadingStatus.Completed;
@@ -256,6 +279,14 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 handler.Exception = new ArgumentException(
                     "Resource ID cannot be null, empty, or whitespace.",
                     nameof(id));
+                return;
+            }
+
+            if (catalogOnly && !HasResource(id))
+            {
+                handler.LoadingStatus = LoadingStatus.Completed;
+                handler.ResourceStatus = ResourceStatus.Failed;
+                handler.Exception = new InvalidOperationException("Resource is not listed in the loaded catalogue: " + id.ResourceId);
                 return;
             }
 
@@ -370,7 +401,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             if (_catalogData == null || !_catalogData.IsLoaded)
             {
-                return !_forceRequiredCatalog;
+                return !_forceRequiredCatalog && !catalogOnly;
             }
 
             return _catalogData.HasResource(resourceId.ResourceId);
@@ -379,9 +410,14 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         public DataType GetDataType(string resourceId) =>
             _catalogData?.GetDataType(resourceId) ?? DataType.Unknown;
 
-        public DataType GetDataType(IAsyncResourceId resourceId)
+        public virtual DataType GetDataType(IAsyncResourceId resourceId)
         {
             return GetDataType(resourceId?.ResourceId);
+        }
+
+        public string GetContentHash(IAsyncResourceId resourceId)
+        {
+            return _catalogData?.GetContentHash(resourceId?.ResourceId);
         }
 
         public string GetCacheKey(IAsyncResourceId resourceId)
@@ -400,9 +436,14 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         public void SetCatalogInterpolationTags(
             IReadOnlyDictionary<string, string> tags)
         {
+            bool changed = (_catalogInterpolationTags?.Count ?? 0) != (tags?.Count ?? 0);
+            if (!changed && tags != null)
+                foreach (var tag in tags)
+                    if (_catalogInterpolationTags == null || !_catalogInterpolationTags.TryGetValue(tag.Key, out string value) || value != tag.Value) { changed = true; break; }
             if (tags == null)
             {
                 _catalogInterpolationTags = null;
+                if (changed) InvalidateTaggedCatalogue();
                 return;
             }
 
@@ -414,6 +455,19 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             }
 
             _catalogInterpolationTags = snapshot;
+            if (changed) InvalidateTaggedCatalogue();
+        }
+
+        private void InvalidateTaggedCatalogue()
+        {
+            if (!_initializationStarted || !_useCatalog) return;
+            unchecked { _catalogGeneration++; }
+            AbortActiveCatalogRequest();
+            CancelAllRequests(new OperationCanceledException("Downloadable catalogue tags changed."));
+            _catalogData = null;
+            _isInitialized = false;
+            InitializationException = null;
+            LastCatalogException = null;
         }
 
         public void SetInterpolationTags(
@@ -445,6 +499,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             );
 
             _catalogData?.Reset();
+            LastCatalogException = null;
+            InitializationException = null;
 
             AbortActiveCatalogRequest();
 
@@ -479,7 +535,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             IDownloadableAsyncResourceId downloadableId
         )
         {
-            if (_catalogData != null && _catalogData.IsLoaded)
+            if (useCatalogPaths && _catalogData != null && _catalogData.IsLoaded)
             {
                 string relativePath = _catalogData.GetRelativePath(resourceId);
                 if (!string.IsNullOrEmpty(relativePath))
@@ -564,6 +620,33 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             uint generation,
             bool throwOnFailure = false)
         {
+            // A queued operation may be superseded before the Dispatcher starts it.
+            if (generation != _catalogGeneration) yield break;
+            _catalogLoading = true;
+            Exception failure = null;
+            try
+            {
+                yield return CoroutineExceptionGuard.Run(
+                    LoadCatalogCoreCoroutine(url, generation, throwOnFailure),
+                    error =>
+                    {
+                        if (generation != _catalogGeneration) return;
+                        LastCatalogException = error;
+                        failure = error;
+                    });
+                if (failure != null && throwOnFailure) throw failure;
+            }
+            finally
+            {
+                if (generation == _catalogGeneration) AbortActiveCatalogRequest();
+            }
+        }
+
+        private IEnumerator LoadCatalogCoreCoroutine(
+            string url,
+            uint generation,
+            bool throwOnFailure)
+        {
             QuickLog.Debug<DownloadableResourceProvider<ResourceType>>(
                 "Catalog download started [gen={0}] URL: {1}",
                 generation, url
@@ -571,6 +654,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             using UnityWebRequest webRequest = UnityWebRequest.Get(url);
             webRequest.downloadHandler = new DownloadHandlerBuffer();
+            if (requestTimeout > 0) webRequest.timeout = Mathf.Max(1, Mathf.CeilToInt(requestTimeout));
             _activeCatalogRequest = webRequest;
 
             if (headers != null)
@@ -581,7 +665,14 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 }
             }
 
-            yield return webRequest.SendWebRequest();
+            UnityWebRequestAsyncOperation operation = webRequest.SendWebRequest();
+            while (!operation.isDone)
+            {
+                if (webRequest.downloadedBytes > (ulong)ResourceByteLimit)
+                    throw new InvalidDataException("Downloadable catalogue exceeds the provider byte limit.");
+                if (generation != _catalogGeneration) yield break;
+                yield return null;
+            }
             if (ReferenceEquals(_activeCatalogRequest, webRequest))
             {
                 _activeCatalogRequest = null;
@@ -599,6 +690,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             if (webRequest.result == UnityWebRequest.Result.Success)
             {
                 byte[] data = webRequest.downloadHandler.data;
+                if (data == null || data.Length > ResourceByteLimit)
+                    throw new InvalidDataException("Downloadable catalogue exceeds the provider byte limit.");
 
                 QuickLog.Debug<DownloadableResourceProvider<ResourceType>>(
                     "Catalog downloaded successfully [gen={0}], {1} bytes.",
@@ -606,6 +699,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
                 );
 
                 _catalogData.LoadFromBytes(data);
+                LastCatalogException = _catalogData.LastException;
 
                 if (_forceRequiredCatalog)
                 {
@@ -626,6 +720,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             }
             else
             {
+                LastCatalogException = new InvalidOperationException("Git/download catalogue unavailable: " + (webRequest.error ?? "Unknown error"));
                 if (_forceRequiredCatalog)
                 {
                     _isInitialized = false;
@@ -663,6 +758,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
         {
             try
             {
+                if (data == null || data.Length > ResourceByteLimit) throw new InvalidDataException("Cached resource exceeds the provider byte limit.");
                 ResourceType resource = ConvertResource(data);
                 if (resource == null)
                 {
@@ -729,6 +825,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             try
             {
+                if (new FileInfo(filePath).Length > (long)ResourceByteLimit + 8)
+                    throw new InvalidDataException("Disk cache exceeds the provider byte limit.");
                 byte[] fileData = File.ReadAllBytes(filePath);
 
                 if (fileData.Length < 8)
@@ -854,6 +952,8 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
             while (!operation.isDone)
             {
+                if (webRequest.downloadedBytes > (ulong)ResourceByteLimit)
+                    throw new InvalidDataException("Download exceeds the provider byte limit.");
                 if (download.IsCanceled)
                 {
                     webRequest.Abort();
@@ -938,6 +1038,12 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             else if (webRequest.result == UnityWebRequest.Result.Success)
             {
                 byte[] data = webRequest.downloadHandler.data;
+                if (data == null || data.Length > ResourceByteLimit)
+                {
+                    FailHandlers(download, new InvalidDataException("Download exceeds the provider byte limit."));
+                    ProcessQueue();
+                    return;
+                }
 
                 if (!TryValidateContentHash(
                         download.ResourceId,
@@ -1399,6 +1505,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         protected virtual void OnDisable()
         {
+            _initializationStarted = false;
             _catalogGeneration++;
             AbortActiveCatalogRequest();
 
@@ -1408,6 +1515,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             ReleaseAllLeasedResources();
             _isInitialized = false;
             InitializationException = null;
+            LastCatalogException = null;
         }
 
         private void HandleInitializationFailure(
@@ -1420,7 +1528,14 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             }
 
             InitializationException = exception;
-            _isInitialized = false;
+            LastCatalogException = exception;
+            AbortActiveCatalogRequest();
+            _isInitialized = catalogOnly && !_forceRequiredCatalog;
+            if (_isInitialized)
+            {
+                QuickLog.Warning<DownloadableResourceProvider<ResourceType>>("Optional catalogue initialization failed: {0}", exception.Message);
+                return;
+            }
             QuickLog.Error<DownloadableResourceProvider<ResourceType>>(
                 "Downloadable provider initialization failed: {0}",
                 exception);
@@ -1428,6 +1543,7 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
 
         private void AbortActiveCatalogRequest()
         {
+            _catalogLoading = false;
             if (_activeCatalogRequest == null)
             {
                 return;
@@ -1447,9 +1563,11 @@ namespace Com.Scheherazade.Common.AsyncResourceLoader
             _activeCatalogRequest = null;
         }
 
-        private static void HandleCatalogInvalidationFailure(
+        private void HandleCatalogInvalidationFailure(
             Exception exception)
         {
+            LastCatalogException = exception;
+            AbortActiveCatalogRequest();
             QuickLog.Error<DownloadableResourceProvider<ResourceType>>(
                 "Downloadable catalog invalidation failed: {0}",
                 exception);
