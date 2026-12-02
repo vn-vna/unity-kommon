@@ -223,7 +223,8 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine.Pla
                 enableLateralMixing = settings.enableLateralMixing, lateralMixChance = settings.lateralMixChance,
                 lateralMixPasses = settings.lateralMixPasses, mixingSeed = settings.mixingSeed,
                 simulationSeed = settings.simulationSeed, gravityX = settings.gravityX, gravityY = settings.gravityY,
-                enableVerticalSettle = settings.enableVerticalSettle
+                enableVerticalSettle = settings.enableVerticalSettle,
+                enableCoherentFalling = settings.enableCoherentFalling
             }.Execute();
             int passes = SandPlaAlgorithmCore.GetLateralMixPassCount(settings)
                 + (settings.enableVerticalSettle ? 1 : 0);

@@ -71,6 +71,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 SandStepSettings local = LocalSettings(DirectionAt(source));
                 if (!SandAlgorithmCore.TryResolveTarget(current, source, local, out int target)) continue;
                 target = StopAtDirectionChange(source, target, local);
+                if (target == source) continue;
                 int incumbent = claims[target] - 1;
                 if (incumbent >= 0 && !Outranks(source, incumbent, target, local)) continue;
                 if (incumbent >= 0) intents[incumbent] = 0;
@@ -102,6 +103,10 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                     + Math.Abs(target / settings.width - source / settings.width);
                 int moved = SandCell.WithFrictionlessSliding((cell & ~0xFF00) | (Math.Min(255, distance) << 8), lateralSlide);
                 next[target] = Stamp(target, moved);
+            }
+            if (settings.enableCoherentFalling)
+            {
+                for (byte code = 1; code <= 4; code++) ResolveCoherentFall(code);
             }
             // Only genuine physical support latches Pipe/Wall airborne grains.
             // A region edge itself is never support.
@@ -147,6 +152,38 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                     if (target == index) continue;
                     current[target] = Stamp(target, cell & ~0xFF00);
                     current[index] = 0;
+                }
+            }
+        }
+
+        private void ResolveCoherentFall(byte code)
+        {
+            SandStepSettings local = LocalSettings(code);
+            int lines = local.gravityX == 0 ? settings.width : settings.height;
+            int length = local.gravityX == 0 ? settings.height : settings.width;
+            for (int line = 0; line < lines; line++)
+            {
+                int occupiedDepth = -1;
+                byte previousModifier = 255;
+                for (int depth = 0; depth < length; depth++)
+                {
+                    int source = LineIndex(line, depth, local);
+                    if (gravity[source] != previousModifier) occupiedDepth = depth - 1;
+                    previousModifier = gravity[source];
+                    if (!Compatible(source, current[source], code) || !Compatible(source, next[source], code))
+                    {
+                        occupiedDepth = depth;
+                        continue;
+                    }
+                    if (next[source] == 0) continue;
+                    int traveled = intents[source] != 0 ? 0
+                        : SandAlgorithmCore.MoveCoherentFollower(current, next, source, depth - occupiedDepth - 1, local);
+                    if (traveled > 0)
+                    {
+                        int target = source + (local.gravityY * settings.width + local.gravityX) * traveled;
+                        next[target] = Stamp(target, next[target]);
+                    }
+                    occupiedDepth = depth - traveled;
                 }
             }
         }
@@ -201,17 +238,25 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 + (target / settings.width - source / settings.width) * local.gravityX;
             int side = PortableMath.Sign(sideways);
             int lateralSteps = Math.Abs(sideways);
-            bool lateralOnly = (target % settings.width - source % settings.width) * local.gravityX
-                + (target / settings.width - source / settings.width) * local.gravityY == 0;
+            int gravitySteps = (target % settings.width - source % settings.width) * local.gravityX
+                + (target / settings.width - source / settings.width) * local.gravityY;
             int index = source;
+            int lastEmpty = source;
             byte direction = DirectionAt(source);
             bool hasMemory = SandCell.GetGravityCode(current[source]) != 0;
-            while (index != target)
+            while (gravitySteps > 0 || lateralSteps > 0)
             {
-                index = Neighbor(index, (lateralOnly ? 0 : local.gravityX) + (lateralSteps > 0 ? side * local.gravityY : 0),
-                    (lateralOnly ? 0 : local.gravityY) + (lateralSteps > 0 ? side * local.gravityX : 0));
-                if (gravity[index] != 0 && (gravity[index] != direction || !hasMemory)) return index;
-                lateralSteps--;
+                int nextIndex = Neighbor(index, (gravitySteps > 0 ? local.gravityX : 0) + (lateralSteps > 0 ? side * local.gravityY : 0),
+                    (gravitySteps > 0 ? local.gravityY : 0) + (lateralSteps > 0 ? side * local.gravityX : 0));
+                if (nextIndex < 0) return lastEmpty;
+                // Long supported slides may have more sideways than gravity-axis steps.
+                // Stop each axis at its target instead of overshooting the finite path.
+                if (gravity[nextIndex] != 0 && (gravity[nextIndex] != direction || !hasMemory))
+                    return current[nextIndex] == 0 ? nextIndex : lastEmpty;
+                index = nextIndex;
+                if (current[index] == 0) lastEmpty = index;
+                if (gravitySteps > 0) gravitySteps--;
+                if (lateralSteps > 0) lateralSteps--;
             }
             return target;
         }
@@ -255,7 +300,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 settings.constantFallSpeed, settings.gravityPerStep, settings.maxFallSpeed, settings.slideChance,
                 settings.preventTemporaryEdgeVacancies, settings.enableLateralMixing, settings.lateralMixChance,
                 settings.lateralMixPasses, settings.mixingSeed, gx, gy, settings.simulationSeed, settings.enableVerticalSettle,
-                settings.contactSlip);
+                settings.contactSlip, settings.enableCoherentFalling);
         }
     }
 }

@@ -7,7 +7,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
 {
     internal static class SandAlgorithmCore
     {
-        public const int AlgorithmVersion = 20;
+        public const int AlgorithmVersion = 21;
         public const int TypeMask = 0xFF;
         public const int VelocityShift = 8;
         public const int VelocityMask = 0x0000FF00;
@@ -70,7 +70,8 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 gravityDirection.y,
                 simulationSeed,
                 stepParams.EnableVerticalSettle,
-                stepParams.ContactSlip
+                stepParams.ContactSlip,
+                stepParams.EnableCoherentFalling
             );
         }
 
@@ -316,6 +317,59 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 x += scanX;
                 y += scanY;
             }
+        }
+
+        /// <summary>Follows committed vacancies without moving any ordinary winner twice. One bounded scan per line.</summary>
+        public static void ResolveCoherentFallLine(
+            SandIntBuffer current,
+            SandIntBuffer intents,
+            SandIntBuffer destination,
+            int line,
+            SandStepSettings settings
+        )
+        {
+            bool vertical = settings.gravityX == 0;
+            int length = vertical ? settings.height : settings.width;
+            int x = vertical ? line : settings.gravityX > 0 ? settings.width - 1 : 0;
+            int y = vertical ? settings.gravityY > 0 ? settings.height - 1 : 0 : line;
+            int occupiedDepth = -1;
+            for (int depth = 0; depth < length; depth++)
+            {
+                int index = y * settings.width + x;
+                if (destination[index] != 0)
+                {
+                    int traveled = IsConfirmedVacating(current, intents, index, settings) ? 0
+                        : MoveCoherentFollower(current, destination, index, depth - occupiedDepth - 1, settings);
+                    occupiedDepth = depth - traveled;
+                }
+                x -= settings.gravityX;
+                y -= settings.gravityY;
+            }
+        }
+
+        /// <summary>The caller fences region boundaries and proves that this source did not already move.</summary>
+        public static int MoveCoherentFollower(
+            SandIntBuffer current,
+            SandIntBuffer destination,
+            int source,
+            int freeDistance,
+            SandStepSettings settings
+        )
+        {
+            if (freeDistance <= 0 || (current[source] & TypeMask) != (int)ElementType.Sand) return 0;
+            int offset = settings.gravityY * settings.width + settings.gravityX;
+            if ((current[source + offset] & TypeMask) != (int)ElementType.Sand) return 0;
+
+            int cell = current[source];
+            int multiplier = SandCell.GetFallSpeedMultiplier(cell);
+            int speed = settings.disableGravity ? settings.constantFallSpeed
+                : GetAcceleratedFallSpeed(cell, settings, multiplier);
+            int traveled = Math.Min(freeDistance, Math.Min(255, speed * multiplier));
+            int target = source + offset * traveled;
+            int moved = SandCell.WithFrictionlessSliding(WithVelocity(cell, traveled), false);
+            destination[source] = 0;
+            destination[target] = SettleSupportedCell(moved, destination, target, settings);
+            return traveled;
         }
 
         public static void ReconcileIntents(

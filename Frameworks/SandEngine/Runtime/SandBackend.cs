@@ -110,6 +110,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
         public int SlideChance;          // = (1 - friction) * 65536
         public SandContactSlip ContactSlip;
         public bool EnableVerticalSettle;
+        public bool EnableCoherentFalling;
         public int SettleBatchSize;
         public bool PreventTemporaryEdgeVacancies;
         public bool EnableLateralMixing;
@@ -409,6 +410,16 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 resolvedMovementHandle
             );
             _pendingHandle = commitHandle;
+            if (settings.enableCoherentFalling)
+            {
+                _pendingHandle = new ResolveCoherentFallJob
+                {
+                    current = _current,
+                    intents = inputIntents,
+                    destination = outputIntents,
+                    settings = settings
+                }.Schedule(SandAlgorithmCore.GetGravityLineCount(settings), 1, commitHandle);
+            }
             _pendingIntents = inputIntents;
             _pendingDestination = outputIntents;
         }

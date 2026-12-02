@@ -7,6 +7,7 @@
 #pragma kernel DetectReconciliationRisk
 #pragma kernel ReconcileIntents
 #pragma kernel CommitMovement
+#pragma kernel ResolveCoherentFall
 #pragma kernel ExtractView
 #pragma kernel ClearCount
 #pragma kernel CountCells
@@ -1672,6 +1673,58 @@ void CommitMovement(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     _Next[index] = SettleSupportedCell(GetCascadeIncomingCell(index), index);
+}
+
+// One worker owns a complete gravity line, including its destination reads and writes.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ResolveCoherentFall(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    int lineIndex = (int)dispatchThreadId.x;
+    bool vertical = _GravityX == 0;
+    if (lineIndex >= (vertical ? _Width : _Height)) return;
+    int length = vertical ? _Height : _Width;
+    int x = vertical ? lineIndex : (_GravityX > 0 ? _Width - 1 : 0);
+    int y = vertical ? (_GravityY > 0 ? _Height - 1 : 0) : lineIndex;
+    int offset = _GravityY * _Width + _GravityX;
+    int occupiedDepth = -1;
+    for (int depth = 0; depth < length; depth++)
+    {
+        int index = y * _Width + x;
+        if (_Next[index] != 0)
+        {
+            int traveled = 0;
+            int freeDistance = depth - occupiedDepth - 1;
+            int cell = _Current[index];
+            if (freeDistance > 0 && (cell & TYPE_MASK) == SAND_TYPE
+                && !IsConfirmedVacating(index) && (_Current[index + offset] & TYPE_MASK) == SAND_TYPE)
+            {
+                int multiplier = 1 + ((cell & FALL_SPEED_MULTIPLIER_MASK) >> FALL_SPEED_MULTIPLIER_SHIFT);
+                int speed = _DisableGravity != 0 ? _ConstantFallSpeed
+                    : min(_MaxFallSpeed, GetVelocity(cell) / multiplier + _GravityPerStep);
+                traveled = min(freeDistance, min(255, speed * multiplier));
+                int target = index + offset * traveled;
+                int moved = WithVelocity(cell, traveled) & ~FRICTIONLESS_SLIDE_MASK;
+                if ((moved & UNSETTLED_MASK) != 0)
+                {
+                    int sx = target % _Width + _GravityX;
+                    int sy = target / _Width + _GravityY;
+                    if (!IsInBounds(sx, sy)) moved &= ~UNSETTLED_MASK;
+                    else
+                    {
+                        int support = _Next[sy * _Width + sx];
+                        int type = support & TYPE_MASK;
+                        if (type == WALL_TYPE || (type == SAND_TYPE && (support & UNSETTLED_MASK) == 0))
+                            moved &= ~UNSETTLED_MASK;
+                    }
+                }
+                _Next[index] = 0;
+                _Next[target] = moved;
+            }
+            occupiedDepth = depth - traveled;
+        }
+        x -= _GravityX;
+        y -= _GravityY;
+    }
 }
 
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]

@@ -57,6 +57,12 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
         bool EnableImmediateSettling { get; }
     }
 
+    /// <summary>Optional budgeted following of same-tick fall vacancies. Absent means legacy behavior.</summary>
+    public interface ISandCoherentFallSettings
+    {
+        bool EnableCoherentFalling { get; }
+    }
+
     /// <summary>Preserves Unity asset null semantics through neutral interfaces.</summary>
     internal static class SandSettingsLifetime
     {

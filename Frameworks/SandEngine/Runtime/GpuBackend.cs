@@ -24,6 +24,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
             "DetectReconciliationRisk";
         private const string ReconcileKernelName = "ReconcileIntents";
         private const string CommitKernelName = "CommitMovement";
+        private const string CoherentFallKernelName = "ResolveCoherentFall";
         private const string ExtractViewKernelName = "ExtractView";
         private const string ClearCountKernelName = "ClearCount";
         private const string CountCellsKernelName = "CountCells";
@@ -87,6 +88,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
         private readonly int _detectRiskKernel;
         private readonly int _reconcileKernel;
         private readonly int _commitKernel;
+        private readonly int _coherentFallKernel;
         private readonly int _extractViewKernel;
         private readonly int _clearCountKernel;
         private readonly int _countCellsKernel;
@@ -164,6 +166,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
             _detectRiskKernel = shader.FindKernel(DetectRiskKernelName);
             _reconcileKernel = shader.FindKernel(ReconcileKernelName);
             _commitKernel = shader.FindKernel(CommitKernelName);
+            _coherentFallKernel = shader.HasKernel(CoherentFallKernelName) ? shader.FindKernel(CoherentFallKernelName) : -1;
             _extractViewKernel = shader.FindKernel(ExtractViewKernelName);
             _clearCountKernel = shader.FindKernel(ClearCountKernelName);
             _countCellsKernel = shader.FindKernel(CountCellsKernelName);
@@ -256,6 +259,11 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
             );
 
             SetShaderParameters(settings);
+            if (settings.enableCoherentFalling
+                && (_coherentFallKernel < 0 || !_shader.IsSupported(_coherentFallKernel)))
+            {
+                throw new NotSupportedException("Coherent falling requires a supported ResolveCoherentFall kernel in the sand compute shader.");
+            }
             if(stepParams.EnableVerticalSettle){_shader.SetBuffer(_compactKernel,"_Current",_currentBuffer);_shader.Dispatch(_compactKernel,CalculateThreadGroupCount(SandAlgorithmCore.GetGravityLineCount(settings)),1,1);}
             BindResolveBuffers();
             int threadGroupCount = CalculateThreadGroupCount(CellCount);
@@ -301,6 +309,14 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
 
             BindCommitBuffers(inputIntents, outputIntents);
             _shader.Dispatch(_commitKernel, threadGroupCount, 1, 1);
+            if (settings.enableCoherentFalling)
+            {
+                _shader.SetBuffer(_coherentFallKernel, CurrentId, _currentBuffer);
+                _shader.SetBuffer(_coherentFallKernel, InputIntentsId, inputIntents);
+                _shader.SetBuffer(_coherentFallKernel, NextId, outputIntents);
+                _shader.Dispatch(_coherentFallKernel,
+                    CalculateThreadGroupCount(SandAlgorithmCore.GetGravityLineCount(settings)), 1, 1);
+            }
             RotateResolvedBuffers(inputIntents, outputIntents);
             CompleteStep(startTimestamp);
         }

@@ -316,6 +316,10 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
             : _batchCollapse.IsPending;
         public int LastBatchCollapseMovedGrains => UsesMixedGravity ? _regionalCollapseMoved : _batchCollapse.LastMovedGrains;
         public int LastBatchCollapseCellReads => UsesMixedGravity ? _regionalCollapseReads : _batchCollapse.LastCellReads;
+#if !PLA_CREATIVE_BUILD
+        public int LastActiveSurfacePairVisits => _batchCollapse.LastPairVisits;
+        public int LastActiveSurfaceWakeVisits => _batchCollapse.LastWakeVisits;
+#endif
 
         /// <summary>
         /// Queues a bounded surface collapse near changed grid cells. Collection
@@ -391,6 +395,11 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
             // Run before the normal tick so it resolves the batch's new surface,
             // and GPU collection can reuse its already synchronized CPU view.
             byte[] field = GravityField;
+#if !PLA_CREATIVE_BUILD
+            if (Settings is ISandActiveSurfaceSettings active && active.EnableActiveSurfaceSettling
+                && (field != null || HasDirectionalGravity || !(Backend is JobBackend)))
+                throw new System.NotSupportedException("Active surface prototype supports uniform-gravity Jobs only.");
+#endif
             GridCoord direction = SandAlgorithmCore.NormalizeGravityDirection(Settings.GravityDirection);
             if (field == null && HasDirectionalGravity)
             {
@@ -409,6 +418,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 SlideChance = (int)((1f - Settings.SlideFriction) * 65536f),
                 ContactSlip = SandContactSlip.FromSettings(Settings as ISandContactSlipSettings),
                 EnableVerticalSettle = ImmediateSettlingEnabled,
+                EnableCoherentFalling = Settings is ISandCoherentFallSettings coherent && coherent.EnableCoherentFalling,
                 SettleBatchSize = Settings.SettleBatchSize,
                 PreventTemporaryEdgeVacancies =
                     Settings.PreventTemporaryEdgeVacancies,

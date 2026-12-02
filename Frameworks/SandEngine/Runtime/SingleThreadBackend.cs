@@ -105,7 +105,8 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 simulationSeed = settings.simulationSeed,
                 gravityX = settings.gravityX,
                 gravityY = settings.gravityY,
-                enableVerticalSettle = stepParams.EnableVerticalSettle
+                enableVerticalSettle = stepParams.EnableVerticalSettle,
+                enableCoherentFalling = settings.enableCoherentFalling
             }.Run();
 
             int mixingPassCount = SandAlgorithmCore.GetLateralMixPassCount(

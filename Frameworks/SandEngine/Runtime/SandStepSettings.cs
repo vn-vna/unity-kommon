@@ -20,13 +20,14 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
         public readonly int gravityX;
         public readonly int gravityY;
         public readonly bool enableVerticalSettle;
+        public readonly bool enableCoherentFalling;
 
         public SandStepSettings(int width, int height, bool disableGravity,
             int constantFallSpeed, int gravityPerStep, int maxFallSpeed, int slideChance,
             bool preventTemporaryEdgeVacancies, bool enableLateralMixing,
             int lateralMixChance, int lateralMixPasses, int mixingSeed,
             int gravityX, int gravityY, int simulationSeed = 0, bool enableVerticalSettle = false,
-            SandContactSlip contactSlip = default)
+            SandContactSlip contactSlip = default, bool enableCoherentFalling = false)
         {
             this.width = width;
             this.height = height;
@@ -45,6 +46,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
             this.gravityX = gravityX;
             this.gravityY = gravityY;
             this.enableVerticalSettle = enableVerticalSettle;
+            this.enableCoherentFalling = enableCoherentFalling;
         }
     }
 }

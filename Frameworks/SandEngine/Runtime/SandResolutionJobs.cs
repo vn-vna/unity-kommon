@@ -127,6 +127,21 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
         }
     }
 
+    /// <summary>Each worker owns a disjoint gravity line in the committed destination.</summary>
+    [BurstCompile]
+    internal struct ResolveCoherentFallJob : IJobParallelFor
+    {
+        [ReadOnly] public SandIntBuffer current;
+        [ReadOnly] public SandIntBuffer intents;
+        [NativeDisableParallelForRestriction] public SandIntBuffer destination;
+        public SandStepSettings settings;
+
+        public void Execute(int line)
+        {
+            SandAlgorithmCore.ResolveCoherentFallLine(current, intents, destination, line, settings);
+        }
+    }
+
     /// <summary>Commits resolved movement without reading the destination buffer.</summary>
     [BurstCompile]
     public struct CommitSandMovementJob : IJobParallelFor
@@ -406,6 +421,7 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
         public int gravityX;
         public int gravityY;
         public bool enableVerticalSettle;
+        public bool enableCoherentFalling;
 
         public void Execute()
         {
@@ -426,7 +442,8 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
                 gravityY,
                 simulationSeed,
                 enableVerticalSettle,
-                contactSlip
+                contactSlip,
+                enableCoherentFalling
             );
 
             for (int index = 0; index < firstIntents.Length; index++)
@@ -475,6 +492,13 @@ namespace Com.Scheherazade.Common.Frameworks.SandEngine
             }
 
             Commit(inputIntents, outputIntents, settings);
+            if (enableCoherentFalling)
+            {
+                for (int line = 0; line < SandAlgorithmCore.GetGravityLineCount(settings); line++)
+                {
+                    SandAlgorithmCore.ResolveCoherentFallLine(current, inputIntents, outputIntents, line, settings);
+                }
+            }
         }
 
         private void BuildProjectedStates(
