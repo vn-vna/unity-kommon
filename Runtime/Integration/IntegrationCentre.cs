@@ -13,6 +13,38 @@ namespace Com.Scheherazade.Common.Integration
     {
         public IReadOnlyList<IIntegrationModule> Modules { get; private set; }
         public IReadOnlyDictionary<Type, IIntegrationModule> ModulesByType { get; private set; }
+        /// <summary>The centre completed its module reset pass, not vendor service readiness.</summary>
+        public bool IsInitialized
+        {
+            get
+            {
+#if UNITY_EDITOR
+                if (!ReferenceEquals(initializationSession, playSession)) return false;
+#endif
+                return isInitialized;
+            }
+            private set => isInitialized = value;
+        }
+        private bool isInitialized;
+
+#if UNITY_EDITOR
+        private static object playSession = new object();
+        private object initializationSession;
+
+        // With domain reload disabled, the asset can survive Play Mode but its ticker cannot.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void BeginPlaySession()
+        {
+            playSession = new object();
+        }
+#endif
+
+        [SerializeField]
+        [Tooltip("Start before the first scene. Disable when the application owns SDK startup.")]
+        private bool automaticStartup = true;
+
+        public bool AutomaticStartup => automaticStartup;
+        private bool initializationStarted;
 
         [SerializeField]
         private ScriptableObject[] moduleScriptableObjects;
@@ -25,7 +57,7 @@ namespace Com.Scheherazade.Common.Integration
         [Tooltip("Hide the ticker GameObject in the hierarchy.")]
         private bool hideTickerGameObject = true;
 
-#if !CREATIVE_CORE_GAME
+#if !CREATIVE_CORE_GAME && !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
 #endif
         private static void Bootstrap()
@@ -40,12 +72,29 @@ namespace Com.Scheherazade.Common.Integration
                 return;
             }
 
-            centre.Initialize();
+            if (centre.AutomaticStartup) centre.Initialize();
         }
 
-        private void Initialize()
+        /// <summary>
+        /// Starts this centre once per play session, on Unity's main thread. A failed
+        /// attempt is not repeated within that session, since modules may already
+        /// have performed external side effects.
+        /// </summary>
+        public void Initialize()
         {
-            Modules = moduleScriptableObjects
+#if UNITY_EDITOR
+            if (!ReferenceEquals(initializationSession, playSession))
+            {
+                initializationSession = playSession;
+                initializationStarted = false;
+                IsInitialized = false;
+                Modules = null;
+                ModulesByType = null;
+            }
+#endif
+            if (initializationStarted) return;
+            initializationStarted = true;
+            Modules = (moduleScriptableObjects ?? Array.Empty<ScriptableObject>())
                 .OfType<IIntegrationModule>()
                 .ToList();
 
@@ -68,7 +117,7 @@ namespace Com.Scheherazade.Common.Integration
                 return;
             }
 
-            foreach (var moduleObj in moduleScriptableObjects)
+            foreach (var moduleObj in moduleScriptableObjects ?? Array.Empty<ScriptableObject>())
             {
                 if (moduleObj == null) continue;
 
@@ -105,6 +154,7 @@ namespace Com.Scheherazade.Common.Integration
                     );
                 }
             }
+            IsInitialized = true;
         }
 
         public T GetModule<T>() where T : class, IIntegrationModule
