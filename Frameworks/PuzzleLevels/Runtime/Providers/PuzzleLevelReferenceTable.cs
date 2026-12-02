@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Com.Scheherazade.Common.AsyncResourceLoader;
 using Com.Scheherazade.Common.Logging;
@@ -42,6 +44,8 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Providers
 
         private Dictionary<string, TextAsset> _lookup;
         private Dictionary<string, DataType> _typeLookup;
+        private readonly Dictionary<string, ContentHashEntry> _contentHashes
+            = new Dictionary<string, ContentHashEntry>(StringComparer.Ordinal);
         private string[] _catalogedIds = Array.Empty<string>();
 
         private static readonly Regex PlaceholderRegex = new Regex(
@@ -57,6 +61,7 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Providers
 
         private void BuildLookup()
         {
+            _contentHashes.Clear();
             _lookup = new Dictionary<string, TextAsset>();
             _typeLookup = new Dictionary<string, DataType>();
             List<string> catalogedIds = new List<string>();
@@ -111,6 +116,52 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Providers
                 && _typeLookup.TryGetValue(id, out DataType dataType)
                     ? dataType
                     : DataType.Unknown;
+        }
+
+        public string GetContentHash(string id)
+        {
+            if (!HasResource(id))
+            {
+                return null;
+            }
+
+            string revision = string.Empty;
+#if UNITY_EDITOR
+            string assetPath = UnityEditor.AssetDatabase.GetAssetPath(_lookup[id]);
+            if (!string.IsNullOrEmpty(assetPath))
+            {
+                revision = UnityEditor.AssetDatabase.GetAssetDependencyHash(assetPath).ToString();
+            }
+#endif
+            if (_contentHashes.TryGetValue(id, out ContentHashEntry entry)
+                && entry.Revision == revision)
+            {
+                return entry.Hash;
+            }
+
+            using SHA256 sha256 = SHA256.Create();
+            byte[] digest = sha256.ComputeHash(_lookup[id].bytes);
+            StringBuilder builder = new StringBuilder(digest.Length * 2);
+            for (int i = 0; i < digest.Length; i++)
+            {
+                builder.Append(digest[i].ToString("x2"));
+            }
+
+            string hash = builder.ToString();
+            _contentHashes[id] = new ContentHashEntry(revision, hash);
+            return hash;
+        }
+
+        private readonly struct ContentHashEntry
+        {
+            public readonly string Revision;
+            public readonly string Hash;
+
+            public ContentHashEntry(string revision, string hash)
+            {
+                Revision = revision;
+                Hash = hash;
+            }
         }
 
 #if UNITY_EDITOR

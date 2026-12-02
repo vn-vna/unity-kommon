@@ -18,8 +18,8 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
     {
         #region Constants
 
-        private const string CanonicalManagerPath
-            = "Assets/Resources/PuzzleLevelManager.asset";
+        private const string CanonicalManagerSuffix
+            = "/Resources/PuzzleLevelManager.asset";
         private const string CanonicalConfigurationPath
             = "Assets/Resources/AsyncResourceLoaderConfiguration.asset";
 
@@ -126,13 +126,21 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                     + "Only one canonical singleton is supported.");
             }
 
-            PuzzleLevelManager canonical
-                = AssetDatabase.LoadAssetAtPath<PuzzleLevelManager>(
-                    CanonicalManagerPath);
+            // Resources keys are independent of the owning project folder.
+            // Duplicate manager assets are still rejected above.
+            PuzzleLevelManager canonical = null;
+            foreach (string guid in guids)
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guid);
+                if (!path.EndsWith(CanonicalManagerSuffix, StringComparison.Ordinal)) continue;
+                canonical = AssetDatabase.LoadAssetAtPath<PuzzleLevelManager>(path);
+                break;
+            }
             if (canonical == null)
             {
                 result.Errors.Add(
-                    $"Canonical manager is missing at '{CanonicalManagerPath}'.");
+                    "Canonical manager is missing at Resources key 'PuzzleLevelManager' "
+                    + "(place PuzzleLevelManager.asset directly inside a Resources folder).");
             }
             else
             {

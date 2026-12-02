@@ -10,7 +10,8 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Providers
     public sealed class PuzzleLevelReferenceTableProvider :
         ReferenceTableAsyncResourceProvider<TextAsset>,
         ICatalogAwareAsyncResourceProvider,
-        IAsyncResourceDataTypeResolver
+        IAsyncResourceDataTypeResolver,
+        IAsyncResourceContentHashResolver
     {
         [SerializeField]
         private PuzzleLevelReferenceTable _table;
@@ -40,6 +41,19 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Providers
             }
 
             return _table.HasResource(referenceId.GetResourceId(this));
+        }
+
+        public override string GetCacheKey(IAsyncResourceId resourceId)
+        {
+            string resolvedId = base.GetCacheKey(resourceId) ?? string.Empty;
+            return $"puzzle-reference-v2|{resolvedId.Length}:{resolvedId}|"
+                + $"{(int)(_table?.GetDataType(resolvedId) ?? DataType.Unknown)}|"
+                + (_table?.GetContentHash(resolvedId) ?? "missing");
+        }
+
+        public string GetContentHash(IAsyncResourceId resourceId)
+        {
+            return _table?.GetContentHash(base.GetCacheKey(resourceId));
         }
 
         public DataType GetDataType(string resourceId)

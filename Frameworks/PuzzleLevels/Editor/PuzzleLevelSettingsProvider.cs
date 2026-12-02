@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using Com.Scheherazade.Common.AsyncResourceLoader;
 using Com.Scheherazade.Common.AsyncResourceLoader.Editor;
 using Com.Scheherazade.Common.Frameworks.PuzzleLevels.Providers;
@@ -13,7 +14,7 @@ using Object = UnityEngine.Object;
 
 namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
 {
-    public class PuzzleLevelSettingsProvider : SettingsProvider
+    public partial class PuzzleLevelSettingsProvider : SettingsProvider
     {
         private const string ConfigAssetPath =
             "Assets/Resources/AsyncResourceLoaderConfiguration.asset";
@@ -32,7 +33,7 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
             "PuzzleLevelSettingsProvider_TabIndex";
 
         private static readonly string[] TabNames =
-            { "Manager", "Providers", "Overrides" };
+            { "Manager", "Providers", "Overrides", "Preloading", "Catalogs" };
 
         private AsyncResourceLoadingConfiguration _config;
         private AsyncResourceLoaderSettingsProvider.ConcreteManagerInfo _managerInfo;
@@ -44,8 +45,8 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
         // Provider cache — avoids per-frame SerializedObject + AssetDatabase lookups
         private ScriptableObject _cachedManagerAsset;
         private int _providerSignature;
-        private readonly Dictionary<Type, ScriptableObject> _providerCache
-            = new Dictionary<Type, ScriptableObject>();
+        private readonly Dictionary<Type, List<ScriptableObject>> _providerCache
+            = new Dictionary<Type, List<ScriptableObject>>();
         private readonly Dictionary<Type, ScriptableObject> _providerCandidates
             = new Dictionary<Type, ScriptableObject>();
 
@@ -62,14 +63,14 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
             IEnumerable<string> keywords = null
         ) : base(path, scopes, keywords)
         {
-            _tabIndex = EditorPrefs.GetInt(TabPrefKey, 0);
+            _tabIndex = Mathf.Clamp(EditorPrefs.GetInt(TabPrefKey, 0), 0, TabNames.Length - 1);
         }
 
         [SettingsProvider]
         public static SettingsProvider CreateSettingsProvider()
         {
             return new PuzzleLevelSettingsProvider(
-                "Project/Frameworks/Puzzle Levels",
+                "Project/Framework/Puzzle Levels",
                 SettingsScope.Project,
                 new[] { "puzzle", "level", "preload", "override", "catalog" }
             );
@@ -81,25 +82,39 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
             {
                 base.OnGUI(searchContext);
 
-                _config = GetOrCreateConfiguration();
-                if (_config == null)
+                _config = FindConfiguration();
+                if (_config == null && _tabIndex != 4)
                 {
                     EditorGUILayout.HelpBox(
-                        "Failed to create or load "
-                        + "AsyncResourceLoaderConfiguration.",
-                        MessageType.Error);
+                        Text("No resource-loader configuration exists. Create it explicitly to begin setup.",
+                            "Chưa có cấu hình resource-loader. Tạo cấu hình để bắt đầu thiết lập."),
+                        MessageType.Info);
+                    using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling))
+                    {
+                        if (GUILayout.Button(Text("Create Loader Configuration", "Tạo cấu hình Loader")))
+                            _config = GetOrCreateConfiguration();
+                    }
+                    if (GUILayout.Button(Text("Configure Catalogs", "Cấu hình Catalog")))
+                    {
+                        _tabIndex = 4;
+                        EditorPrefs.SetInt(TabPrefKey, _tabIndex);
+                    }
                     return;
                 }
 
-                _managerInfo = AsyncResourceLoaderSettingsProvider.FindManagerInfo(
+                _managerInfo = _config == null ? null : AsyncResourceLoaderSettingsProvider.FindManagerInfo(
                     typeof(PuzzleLevelManager), _config);
 
-                DrawManagerCardHeader();
-                GUILayout.Space(4);
+                if (_tabIndex != 4)
+                {
+                    DrawManagerCardHeader();
+                    GUILayout.Space(4);
+                }
 
                 int newTab = GUILayout.Toolbar(_tabIndex, TabNames);
-                if (newTab != _tabIndex)
+                if (newTab != _tabIndex && CanLeaveCatalogContext())
                 {
+                    CancelCatalogOperation();
                     _tabIndex = newTab;
                     EditorPrefs.SetInt(TabPrefKey, _tabIndex);
                 }
@@ -109,6 +124,12 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                 EditorGUI.DrawRect(dividerRect,
                     new Color(0.5f, 0.5f, 0.5f, 0.3f));
                 GUILayout.Space(4);
+
+                if (_tabIndex == 4)
+                {
+                    DrawCatalogsTab();
+                    return;
+                }
 
                 _scrollPosition = EditorGUILayout.BeginScrollView(_scrollPosition);
 
@@ -122,6 +143,9 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                         break;
                     case 2:
                         DrawOverridesTab();
+                        break;
+                    case 3:
+                        DrawPreloadingTab();
                         break;
                 }
 
@@ -146,13 +170,20 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
             base.OnActivate(searchContext, rootElement);
             Undo.undoRedoPerformed += HandleProjectStateChanged;
             EditorApplication.projectChanged += HandleProjectStateChanged;
+            AssemblyReloadEvents.beforeAssemblyReload += CancelCatalogOperation;
+            EditorApplication.quitting += CancelCatalogOperation;
+            EditorApplication.playModeStateChanged += HandleCatalogPlayModeChange;
             InvalidateCaches();
         }
 
         public override void OnDeactivate()
         {
+            DeactivateCatalogs();
             Undo.undoRedoPerformed -= HandleProjectStateChanged;
             EditorApplication.projectChanged -= HandleProjectStateChanged;
+            AssemblyReloadEvents.beforeAssemblyReload -= CancelCatalogOperation;
+            EditorApplication.quitting -= CancelCatalogOperation;
+            EditorApplication.playModeStateChanged -= HandleCatalogPlayModeChange;
             InvalidateCaches();
             base.OnDeactivate();
         }
@@ -172,24 +203,7 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                         "Puzzle Level Manager", EditorStyles.boldLabel);
                     GUILayout.FlexibleSpace();
 
-                    string badgeText = hasManager ? " ACTIVE " : " MISSING ";
-                    Color badgeColor = hasManager
-                        ? new Color(0.2f, 0.7f, 0.2f)
-                        : new Color(0.8f, 0.3f, 0.2f);
-
-                    GUIStyle badgeStyle = new GUIStyle(EditorStyles.miniButton)
-                    {
-                        normal = { textColor = Color.white },
-                        fontSize = 10,
-                        fontStyle = FontStyle.Bold,
-                        alignment = TextAnchor.MiddleCenter,
-                        fixedWidth = 90
-                    };
-
-                    Color prevColor = GUI.backgroundColor;
-                    GUI.backgroundColor = badgeColor;
-                    GUILayout.Label(badgeText, badgeStyle, GUILayout.Height(20));
-                    GUI.backgroundColor = prevColor;
+                    GUILayout.Label(hasManager ? Text("CONFIGURED", "ĐÃ CẤU HÌNH") : Text("MISSING", "CHƯA CÓ"), EditorStyles.miniLabel);
                 }
 
                 if (hasManager)
@@ -249,6 +263,38 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                 EditorGUILayout.LabelField(
                     "MANAGER CONFIGURATION", EditorStyles.miniBoldLabel);
                 editor.OnInspectorGUI();
+            }
+
+            PuzzleLevelManager manager = _managerInfo.AttachedAsset as PuzzleLevelManager;
+            if (manager == null) return;
+            EditorGUILayout.HelpBox(Text(
+                "Allow Load Levels is a hard stop, including overrides and memory hits. Memory Only serves existing manager-memory levels and overrides without invoking providers or disk caches. Background preloads run one at a time; foreground loads bypass the bounded queue. Lower provider priorities run first; ties retain configured order.",
+                "Allow Load Levels là công tắc chặn toàn bộ, kể cả ghi đè và bộ nhớ. Memory Only chỉ dùng cấp độ đã có trong bộ nhớ manager và ghi đè, không gọi provider hay đọc bộ đệm đĩa. Tải trước chạy từng cấp độ; tải trực tiếp bỏ qua hàng đợi giới hạn. Priority thấp hơn chạy trước; cùng Priority giữ thứ tự cấu hình."
+            ), MessageType.Info);
+            if (!Application.isPlaying) return;
+            EditorGUILayout.LabelField(Text("Selected manager state", "Trạng thái manager đang chọn"), manager.Status.ToString());
+            EditorGUILayout.LabelField(Text("Pending level loads", "Cấp độ đang tải"), manager.PendingLevelCount.ToString());
+            EditorGUILayout.LabelField(Text("Outstanding preloads", "Yêu cầu tải trước"),
+                manager.OutstandingPreloadCount + " / " + manager.MaxQueuedPreloads);
+            if (manager.InitializationException != null)
+                EditorGUILayout.HelpBox(manager.InitializationException.Message, MessageType.Warning);
+            if (manager.LastPreloadException != null)
+            {
+                EditorGUILayout.LabelField(Text("Last preload failure", "Lỗi tải trước gần nhất"), EditorStyles.boldLabel);
+                EditorGUILayout.HelpBox(manager.LastPreloadException.Message, MessageType.Warning);
+            }
+            EditorGUILayout.HelpBox(Text(
+                "Provider reference/order changes need an explicit runtime apply. Applying cancels pending requests and clears manager memory; provider disk caches are retained.",
+                "Đổi tham chiếu/thứ tự provider cần áp dụng rõ ràng khi chạy. Áp dụng sẽ hủy yêu cầu đang chờ và xóa bộ nhớ manager; bộ đệm đĩa của provider được giữ lại."
+            ), MessageType.Info);
+            if (GUILayout.Button(Text("Apply Runtime Providers", "Áp dụng Provider"))
+                && EditorUtility.DisplayDialog(Text("Apply Provider Configuration", "Áp dụng cấu hình Provider"),
+                    Text("Cancel pending level loads and clear this manager's memory cache? Authored assets and provider disk caches will not be deleted.",
+                        "Hủy yêu cầu cấp độ đang chờ và xóa bộ nhớ đệm của manager này? Tài nguyên đã soạn và bộ đệm đĩa của provider không bị xóa."),
+                    Text("Apply", "Áp dụng"), Text("Cancel", "Hủy")))
+            {
+                if (manager != null && _managerInfo?.AttachedAsset == manager)
+                    manager.ApplyProviderConfiguration();
             }
         }
 
@@ -415,6 +461,9 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
             }
 
             DrawPuzzleLevelProviderSection();
+            if (Application.isPlaying)
+                EditorGUILayout.HelpBox(Text("Apply changed provider references/order from the Manager tab using Apply Runtime Providers.",
+                    "Áp dụng tham chiếu/thứ tự provider đã đổi bằng nút Áp dụng Provider trong tab Manager."), MessageType.Info);
         }
 
         #region Puzzle Level Provider Cards
@@ -455,7 +504,7 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
 
                 GUILayout.Space(4);
 
-                foreach (PuzzleLevelProviderCard card in ProviderCards)
+                foreach (PuzzleLevelProviderCard card in GetVisibleProviderCards())
                 {
                     DrawPuzzleLevelProviderCard(card);
                     GUILayout.Space(4);
@@ -467,12 +516,29 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
             }
         }
 
+        private List<PuzzleLevelProviderCard> GetVisibleProviderCards()
+        {
+            EnsureProviderCache();
+            var cards = new List<PuzzleLevelProviderCard>(ProviderCards);
+            var known = new HashSet<Type>();
+            foreach (PuzzleLevelProviderCard card in ProviderCards) known.Add(card.ProviderType);
+            var custom = new List<PuzzleLevelProviderCard>();
+            foreach (Type type in _providerCache.Keys)
+            {
+                if (!known.Add(type)) continue;
+                var metadata = Attribute.GetCustomAttribute(type, typeof(ResourceProviderAttribute)) as ResourceProviderAttribute;
+                custom.Add(new PuzzleLevelProviderCard(metadata?.DisplayName ?? type.Name, type));
+            }
+            custom.Sort((left, right) => string.CompareOrdinal(left.DisplayName, right.DisplayName));
+            cards.AddRange(custom);
+            return cards;
+        }
+
         private void DrawPuzzleLevelProviderCard(
             PuzzleLevelProviderCard card)
         {
-            ScriptableObject existingAsset
-                = FindProviderInArray(card.ProviderType);
-            bool isEnabled = existingAsset != null;
+            EnsureProviderCache();
+            _providerCache.TryGetValue(card.ProviderType, out List<ScriptableObject> attached);
 
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
@@ -482,34 +548,27 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                         card.DisplayName, EditorStyles.boldLabel);
                     GUILayout.FlexibleSpace();
 
-                    if (isEnabled)
+                    GUILayout.Label(attached == null ? "NOT ATTACHED" : attached.Count + " ATTACHED", EditorStyles.miniLabel);
+                }
+
+                if (attached != null)
+                {
+                    foreach (ScriptableObject existingAsset in attached)
                     {
-                        if (GUILayout.Button("Disable",
-                                GUILayout.Width(70)))
+                        using (new EditorGUILayout.HorizontalScope())
                         {
-                            DisablePuzzleLevelProvider(
-                                card.ProviderType);
-                            return;
+                            EditorGUILayout.ObjectField(existingAsset, card.ProviderType, false);
+                            if (GUILayout.Button(Text("Detach", "Gỡ"), GUILayout.Width(70)))
+                            {
+                                DisablePuzzleLevelProvider(existingAsset);
+                                GUIUtility.ExitGUI();
+                            }
                         }
-                    }
-                    else
-                    {
-                        GUILayout.Label(
-                            " DISABLED ",
-                            EditorStyles.miniLabel,
-                            GUILayout.Width(70));
+                        DrawPuzzleLevelProviderBody(card, existingAsset);
                     }
                 }
 
-                if (isEnabled)
-                {
-                    GUILayout.Space(4);
-                    DrawPuzzleLevelProviderBody(card, existingAsset);
-                }
-                else
-                {
-                    DrawDisabledProviderBody(card);
-                }
+                DrawDisabledProviderBody(card);
             }
         }
 
@@ -640,7 +699,7 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                         EditorStyles.miniButton,
                         GUILayout.Width(80)))
                 {
-                    DeletePuzzleLevelProvider(card, existingAsset);
+                    DeletePuzzleLevelProvider(existingAsset);
                 }
             }
         }
@@ -648,13 +707,6 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
         #endregion
 
         #region Provider Lifecycle Helpers
-
-        private ScriptableObject FindProviderInArray(Type providerType)
-        {
-            EnsureProviderCache();
-            _providerCache.TryGetValue(providerType, out ScriptableObject cached);
-            return cached;
-        }
 
         private void EnsureProviderCache()
         {
@@ -700,7 +752,9 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                             .objectReferenceValue as ScriptableObject;
                     if (asset != null)
                     {
-                        _providerCache[asset.GetType()] = asset;
+                        if (!_providerCache.TryGetValue(asset.GetType(), out var assets))
+                            _providerCache[asset.GetType()] = assets = new List<ScriptableObject>();
+                        if (!assets.Contains(asset)) assets.Add(asset);
                     }
                 }
             }
@@ -716,94 +770,35 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
                 return;
             }
 
-            using (SerializedObject so = new SerializedObject(
-                       _managerInfo.AttachedAsset))
-            {
-                SerializedProperty prop
-                    = so.FindProperty("initialProviders");
-                if (prop == null) return;
-
-                so.Update();
-
-                if (FindProviderInArray(card.ProviderType) == null)
-                {
-                    Undo.RecordObject(
-                        _managerInfo.AttachedAsset,
-                        $"Enable {card.DisplayName} Provider");
-                    int idx = prop.arraySize++;
-                    prop.GetArrayElementAtIndex(idx)
-                        .objectReferenceValue = asset;
-                }
-
-                so.ApplyModifiedProperties();
-            }
-
-            EditorUtility.SetDirty(_managerInfo.AttachedAsset);
-            AssetDatabase.SaveAssets();
+            PuzzleLevelProviderActions.Attach(_managerInfo.AttachedAsset, asset);
             EditorGUIUtility.PingObject(asset);
 
             _cachedManagerAsset = null;
             ClearCachedEditors();
         }
 
-        private void DisablePuzzleLevelProvider(Type providerType)
+        private static string Text(string english, string vietnamese)
+            => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "vi" ? vietnamese : english;
+
+        private void DisablePuzzleLevelProvider(ScriptableObject providerAsset)
         {
-            using (SerializedObject so = new SerializedObject(
-                       _managerInfo.AttachedAsset))
-            {
-                SerializedProperty prop
-                    = so.FindProperty("initialProviders");
-                if (prop == null) return;
-
-                so.Update();
-                Undo.RecordObject(
-                    _managerInfo.AttachedAsset,
-                    "Disable Puzzle Level Provider");
-
-                for (int i = 0; i < prop.arraySize; i++)
-                {
-                    ScriptableObject asset
-                        = prop.GetArrayElementAtIndex(i)
-                            .objectReferenceValue as ScriptableObject;
-                    if (asset != null
-                        && providerType.IsInstanceOfType(asset))
-                    {
-                        prop.DeleteArrayElementAtIndex(i);
-                        // Clean up null gap Unity sometimes leaves
-                        if (i < prop.arraySize
-                            && prop.GetArrayElementAtIndex(i)
-                                .objectReferenceValue == null)
-                        {
-                            prop.DeleteArrayElementAtIndex(i);
-                        }
-
-                        break;
-                    }
-                }
-
-                so.ApplyModifiedProperties();
-            }
-
-            EditorUtility.SetDirty(_managerInfo.AttachedAsset);
-            AssetDatabase.SaveAssets();
-
+            PuzzleLevelProviderActions.Detach(_managerInfo?.AttachedAsset, providerAsset);
             _cachedManagerAsset = null;
             ClearCachedEditors();
         }
 
-        private void DeletePuzzleLevelProvider(
-            PuzzleLevelProviderCard card,
-            ScriptableObject existingAsset)
+        private void DeletePuzzleLevelProvider(ScriptableObject existingAsset)
         {
-            string assetPath = AssetDatabase.GetAssetPath(existingAsset);
             string assetName = existingAsset.name;
-            List<PuzzleLevelManager> users = FindProviderUsers(existingAsset);
+            List<string> users = PuzzleLevelProviderActions.FindDependents(
+                existingAsset,
+                _managerInfo?.AttachedAsset);
 
-            if (users.Count > 1)
+            if (users.Count > 0)
             {
                 EditorUtility.DisplayDialog(
                     "Shared Provider Cannot Be Deleted",
-                    $"'{assetName}' is referenced by {users.Count} managers. "
+                    $"'{assetName}' is referenced by {users.Count} other assets. "
                     + "Disable it here, then remove all remaining references "
                     + "before deleting the asset.",
                     "OK");
@@ -812,74 +807,29 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
 
             if (!EditorUtility.DisplayDialog(
                     "Move Provider to Trash",
-                    $"Disable '{assetName}' and move its asset to the OS trash?",
+                    $"Disable '{assetName}' and move its asset to the OS trash?\n\n"
+                    + "This cannot be undone in Unity.",
                     "Move to Trash", "Cancel"))
             {
                 return;
             }
 
-            DisablePuzzleLevelProvider(card.ProviderType);
-
-            if (!string.IsNullOrEmpty(assetPath))
+            if (!PuzzleLevelProviderActions.TryDelete(
+                    _managerInfo?.AttachedAsset,
+                    existingAsset,
+                    AssetDatabase.MoveAssetToTrash,
+                    out string error))
             {
-                if (!AssetDatabase.MoveAssetToTrash(assetPath))
-                {
-                    EnablePuzzleLevelProvider(card, existingAsset);
-                    EditorUtility.DisplayDialog(
-                        "Delete Failed",
-                        $"Could not move '{assetName}' to the trash.",
-                        "OK");
-                    return;
-                }
-
-                AssetDatabase.SaveAssets();
+                EditorUtility.DisplayDialog("Delete Failed", error, "OK");
+            }
+            else
+            {
+                QuickLog.Info<PuzzleLevelSettingsProvider>(
+                    "Moved provider '{0}' to the trash.", assetName);
             }
 
-            QuickLog.Info<PuzzleLevelSettingsProvider>(
-                "Moved provider '{0}' to the trash.",
-                assetName);
-        }
-
-        private static List<PuzzleLevelManager> FindProviderUsers(
-            ScriptableObject provider)
-        {
-            List<PuzzleLevelManager> users = new List<PuzzleLevelManager>();
-            string[] managerGuids = AssetDatabase.FindAssets(
-                $"t:{nameof(PuzzleLevelManager)}");
-            foreach (string managerGuid in managerGuids)
-            {
-                string managerPath = AssetDatabase.GUIDToAssetPath(managerGuid);
-                PuzzleLevelManager manager
-                    = AssetDatabase.LoadAssetAtPath<PuzzleLevelManager>(
-                        managerPath);
-                if (manager == null)
-                {
-                    continue;
-                }
-
-                using SerializedObject serializedManager
-                    = new SerializedObject(manager);
-                SerializedProperty providers
-                    = serializedManager.FindProperty("initialProviders");
-                if (providers == null)
-                {
-                    continue;
-                }
-
-                for (int i = 0; i < providers.arraySize; i++)
-                {
-                    if (providers.GetArrayElementAtIndex(i).objectReferenceValue
-                        != provider)
-                    {
-                        continue;
-                    }
-
-                    users.Add(manager);
-                    break;
-                }
-            }
-
-            return users;
+            _cachedManagerAsset = null;
+            ClearCachedEditors();
         }
 
         private void ClearCachedEditors()
@@ -897,12 +847,14 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
 
         private void HandleProjectStateChanged()
         {
+            InvalidateCatalogPlan();
             InvalidateCaches();
             Repaint();
         }
 
         private void InvalidateCaches()
         {
+            InvalidatePreloadPreview();
             _managerAssetCount = -1;
             _cachedManagerAsset = null;
             _providerSignature = 0;
@@ -1175,13 +1127,18 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor
             InvalidateCaches();
         }
 
-        private static AsyncResourceLoadingConfiguration GetOrCreateConfiguration()
+        private static AsyncResourceLoadingConfiguration FindConfiguration()
         {
             var config = AsyncResourceLoadingConfiguration.Instance;
             if (config != null) return config;
 
-            config = AssetDatabase.LoadAssetAtPath<AsyncResourceLoadingConfiguration>(
+            return AssetDatabase.LoadAssetAtPath<AsyncResourceLoadingConfiguration>(
                 ConfigAssetPath);
+        }
+
+        private static AsyncResourceLoadingConfiguration GetOrCreateConfiguration()
+        {
+            var config = FindConfiguration();
             if (config != null) return config;
 
             config = ScriptableObject.CreateInstance<AsyncResourceLoadingConfiguration>();

@@ -1,3 +1,4 @@
+#if !SCHEHERAZADE_DISABLE_PUZZLE_LEVELS
 using System;
 using System.Collections.Generic;
 using System.Security.Cryptography;
@@ -578,3 +579,4 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Editor.Validation
         #endregion
     }
 }
+#endif

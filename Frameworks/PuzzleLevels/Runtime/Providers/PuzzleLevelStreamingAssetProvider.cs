@@ -1,4 +1,5 @@
 using System.Text;
+using System;
 using Com.Scheherazade.Common.AsyncResourceLoader;
 using UnityEngine;
 
@@ -20,16 +21,28 @@ namespace Com.Scheherazade.Common.Frameworks.PuzzleLevels.Providers
         [SerializeField]
         private string _pathFormat = "{id}";
 
-        internal string PathFormat => _pathFormat;
+        [SerializeField, Tooltip("Text preserves the legacy UTF8 provider behavior. Binary preserves raw file bytes without conversion.")]
+        private DataType _dataType = DataType.Text;
+
+        public string PathFormat => _pathFormat;
+        public DataType ConfiguredDataType => _dataType;
 
         protected override TextAsset ConvertResource(byte[] data)
         {
-            return new TextAsset(Encoding.UTF8.GetString(data));
+            return _dataType == DataType.Binary
+                ? new TextAsset(new ReadOnlySpan<byte>(data))
+                : new TextAsset(Encoding.UTF8.GetString(data));
+        }
+
+        public override DataType GetDataType(IAsyncResourceId resourceId)
+        {
+            DataType catalogType = base.GetDataType(resourceId);
+            return catalogType == DataType.Unknown ? _dataType : catalogType;
         }
 
         public bool SupportsDataType(DataType dataType)
         {
-            return dataType is DataType.Unknown or DataType.Text;
+            return _dataType == DataType.Binary ? dataType == DataType.Binary : dataType is DataType.Unknown or DataType.Text;
         }
     }
 }
