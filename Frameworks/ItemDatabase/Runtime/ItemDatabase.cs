@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -8,9 +9,9 @@ namespace Com.Scheherazade.Common.ItemDatabase
 {
     /// <summary>
     /// Public API for the Item Database framework.
-    /// All methods are safe to call even when the module is disabled
-    /// (no configuration asset found). Queries return default/empty values;
-    /// writes are silent no-ops.
+    /// Queries expose committed state. Result-bearing writes report disabled,
+    /// rejected or indeterminate outcomes explicitly. Creating a write context
+    /// requires a ready session; corrupted storage never becomes an empty balance.
     /// </summary>
     public static class ItemDatabase
     {
@@ -30,9 +31,15 @@ namespace Com.Scheherazade.Common.ItemDatabase
         private static ItemDatabaseDirector TryGetReadyDirector()
         {
             ItemDatabaseDirector director = ItemDatabaseDirector.Instance;
-            return ItemDatabaseDirector.State == ItemDatabaseLifecycleState.Ready
+            if (director != null && State == ItemDatabaseLifecycleState.RecoveryRequired && director.Engine == null)
+            {
+                throw new ItemDatabaseException("No validated inventory snapshot is available. Recovery is required; an empty balance would be misleading.");
+            }
+            return (ItemDatabaseDirector.State == ItemDatabaseLifecycleState.Ready
+                    || ItemDatabaseDirector.State == ItemDatabaseLifecycleState.RecoveryRequired
+                    || ItemDatabaseDirector.State == ItemDatabaseLifecycleState.Initializing)
                 && director != null
-                && director.IsReady
+                && director.Engine != null
                 ? director
                 : null;
         }
@@ -51,6 +58,10 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         private static ItemOperationResult CreateUnavailableResult()
         {
+            if (State == ItemDatabaseLifecycleState.RecoveryRequired)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.RecoveryRequired, "Inventory storage requires recovery.");
+            }
             return !IsEnabled
                 ? ItemOperationResult.Disabled()
                 : ItemOperationResult.Unavailable(
@@ -134,6 +145,66 @@ namespace Com.Scheherazade.Common.ItemDatabase
             }
         }
 
+        public static long GetQuantity(string itemId)
+        {
+            return TryGetReadyDirector()?.Engine.GetQuantity(itemId) ?? 0;
+        }
+
+        public static ItemDatabaseWriteContext CreateWriteContext(string operationId = null)
+        {
+            ItemDatabaseDirector director = TryGetReadyDirector();
+            if (director == null || !director.IsReady) throw new ItemDatabaseException("Inventory is not ready.");
+            return director.CreateWriteContext(operationId);
+        }
+
+        public static ItemOperationResult GetOperationResult(string operationId)
+        {
+            return TryGetReadyDirector()?.GetOperationResult(operationId);
+        }
+
+        public static async Task ReloadAsync(CancellationToken ct = default)
+        {
+            ItemDatabaseDirector director = ItemDatabaseDirector.Instance;
+            if (director == null) throw new ItemDatabaseException("No active inventory director.");
+            await director.ReloadAsync(ct);
+        }
+
+        public static Task<IReadOnlyList<ItemDatabaseRecoverySnapshot>> InspectRecoverySnapshotsAsync(CancellationToken ct = default)
+        {
+            ItemDatabaseDirector director = ItemDatabaseDirector.Instance;
+            if (director == null) throw new ItemDatabaseException("No active inventory director.");
+            return director.InspectRecoverySnapshotsAsync(ct);
+        }
+
+        public static ItemOperationResult PreviewExchange(InventoryExchangeRequest request)
+        {
+            return TryGetReadyDirector()?.PreviewExchange(request) ?? CreateUnavailableResult();
+        }
+
+        public static async Task<ItemOperationResult> ConsumeByItemIdAsync(
+            string itemId, int quantity, ItemDatabaseWriteContext? context = null, CancellationToken ct = default)
+        {
+            ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
+            if (director == null) return CreateUnavailableResult();
+            return await director.ConsumeByItemIdAsync(itemId, quantity, context, ct);
+        }
+
+        public static async Task<ItemOperationResult> ExecuteExchangeAsync(
+            InventoryExchangeRequest request, ItemDatabaseWriteContext context, CancellationToken ct = default)
+        {
+            ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
+            if (director == null) return CreateUnavailableResult();
+            return await director.ExecuteExchangeAsync(request, context, ct);
+        }
+
+        public static async Task<ItemOperationResult> AddItemAsync(
+            AddItemRequest request, ItemDatabaseWriteContext context, CancellationToken ct = default)
+        {
+            ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
+            if (director == null) return CreateUnavailableResult();
+            return await director.AddItemAsync(request, context, ct);
+        }
+
         /// <summary>Snapshot of every inventory item (used by sweep middleware).</summary>
         public static InventoryItem[] AllItems
         {
@@ -185,24 +256,27 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         public static async Task<ItemOperationResult> TryRemoveItemAsync(
             string key,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
         {
             ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
             if (director == null) return CreateUnavailableResult();
-            return await director.TryRemoveItemAsync(key, ct);
+            return await director.TryRemoveItemAsync(key, ct, context);
         }
 
         public static async Task<ItemOperationResult> RemoveQuantityAsync(
             string key,
             int quantity,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
         {
             ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
             if (director == null) return CreateUnavailableResult();
             return await director.RemoveQuantityAsync(
                 key,
                 quantity,
-                ct
+                ct,
+                context
             );
         }
 
@@ -229,7 +303,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
         public static async Task<ItemOperationResult> TrySetTagAsync<T>(
             string key,
             T data,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
             where T : ITagData
         {
             if (data == null)
@@ -256,7 +331,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
                 key,
                 tagDefinitionType,
                 data,
-                ct
+                ct,
+                context
             );
         }
 
@@ -272,14 +348,16 @@ namespace Com.Scheherazade.Common.ItemDatabase
         public static async Task<ItemOperationResult> TryRemoveTagAsync(
             string key,
             Type tagDefinitionType,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
         {
             ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
             if (director == null) return CreateUnavailableResult();
             return await director.TryRemoveTagAsync(
                 key,
                 tagDefinitionType,
-                ct
+                ct,
+                context
             );
         }
 

@@ -10,7 +10,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
         Disabled,
         Rejected,
         Cancelled,
-        Failed
+        Failed,
+        Indeterminate
     }
 
     public enum ItemDatabaseErrorCode
@@ -30,7 +31,12 @@ namespace Com.Scheherazade.Common.ItemDatabase
         ImmutableStackIdentity,
         InsufficientQuantity,
         Cancelled,
-        InternalFailure
+        InternalFailure,
+        InvalidOperationContext,
+        RevisionConflict,
+        OperationIdConflict,
+        CapacityExceeded,
+        RecoveryRequired
     }
 
     public readonly struct ItemStackDelta
@@ -72,6 +78,10 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         public IReadOnlyList<ItemStackDelta> Deltas { get; }
 
+        public ItemDatabaseWriteContext? WriteContext { get; private set; }
+        public bool IsDurable { get; private set; }
+        public bool WasReplay { get; private set; }
+
         public bool Succeeded => Status == ItemOperationStatus.Succeeded
             || Status == ItemOperationStatus.NoChange;
 
@@ -86,7 +96,38 @@ namespace Com.Scheherazade.Common.ItemDatabase
             ErrorCode = errorCode;
             Message = message;
             CommittedVersion = committedVersion;
-            Deltas = deltas ?? EmptyDeltas;
+            Deltas = Array.AsReadOnly(deltas != null
+                ? (ItemStackDelta[])deltas.Clone()
+                : EmptyDeltas);
+        }
+
+        internal ItemOperationResult AsDurable(
+            long revision,
+            ItemDatabaseWriteContext context,
+            bool replay = false)
+        {
+            var deltas = new ItemStackDelta[Deltas.Count];
+            for (int i = 0; i < deltas.Length; i++) deltas[i] = Deltas[i];
+            return new ItemOperationResult(Status, ErrorCode, Message, revision, deltas)
+            {
+                WriteContext = context,
+                IsDurable = true,
+                WasReplay = replay
+            };
+        }
+
+        internal static ItemOperationResult Indeterminate(
+            ItemDatabaseWriteContext context,
+            Exception exception)
+        {
+            return new ItemOperationResult(
+                ItemOperationStatus.Indeterminate,
+                ItemDatabaseErrorCode.RecoveryRequired,
+                "The storage outcome is unknown. Reload and resolve the operation ID before retrying. "
+                    + exception.Message,
+                context.ExpectedRevision,
+                null
+            ) { WriteContext = context };
         }
 
         internal static ItemOperationResult Success(

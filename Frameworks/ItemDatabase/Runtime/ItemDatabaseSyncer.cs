@@ -1,420 +1,231 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Com.Scheherazade.Common.DataSync;
-using Com.Scheherazade.Common.Logging;
 
 namespace Com.Scheherazade.Common.ItemDatabase
 {
-    /// <summary>
-    /// Event-driven persistence bridge. Saves are single-flight and
-    /// acknowledge only the exact mutation version captured by the saved
-    /// snapshot, so a concurrent mutation can never be marked persisted.
-    /// </summary>
-    public class ItemDatabaseSyncer
+    internal interface IItemDatabaseSnapshotTransport
     {
-        private const int MaxDirtyDurationMs = 5000;
+        Task<bool> ExistsAsync(string key, CancellationToken cancellationToken);
+        Task<ItemDatabaseStoredEnvelope> ReadAsync(string key, CancellationToken cancellationToken);
+        Task WriteAsync(string key, ItemDatabaseStoredEnvelope envelope, CancellationToken cancellationToken);
+    }
 
-        private readonly ItemDatabaseEngine _engine;
+    internal sealed class DataSyncItemDatabaseTransport : IItemDatabaseSnapshotTransport
+    {
+        private static async Task<DataSyncDirector> GetDirectorAsync(CancellationToken ct)
+        {
+            await ItemDatabaseTaskUtility.WaitAsync(DataSyncDirector.ReadyTask, ct);
+            return DataSyncDirector.Instance
+                ?? throw new ItemDatabaseException("DataSync is ready without an active director.");
+        }
+
+        public async Task<bool> ExistsAsync(string key, CancellationToken ct)
+        {
+            DataSyncDirector director = await GetDirectorAsync(ct);
+            return await director.ExistsStrictAsync(key, ct);
+        }
+
+        public async Task<ItemDatabaseStoredEnvelope> ReadAsync(string key, CancellationToken ct)
+        {
+            DataSyncDirector director = await GetDirectorAsync(ct);
+            DataSyncLoadResult<ItemDatabaseStoredEnvelope> loaded = await director
+                .LoadStrictWithPayloadAsync<ItemDatabaseStoredEnvelope>(key, ct);
+            return loaded.Data;
+        }
+
+        public async Task WriteAsync(string key, ItemDatabaseStoredEnvelope envelope, CancellationToken ct)
+        {
+            DataSyncDirector director = await GetDirectorAsync(ct);
+            await director.SaveStrictAcknowledgedAsync(key, envelope, ct);
+        }
+    }
+
+    /// <summary>
+    /// Three rotating full snapshots over the existing strict DataSync/file path.
+    /// A candidate becomes current only after write and exact readback succeed.
+    /// </summary>
+    public sealed class ItemDatabaseSyncer
+    {
+        private const int SnapshotSlots = 3;
+        private readonly IItemDatabaseSnapshotTransport _transport;
         private readonly string _saveKey;
-        private readonly string _legacyBackupKey;
-        private readonly CancellationTokenSource _lifetimeSource
-            = new CancellationTokenSource();
-        private readonly SemaphoreSlim _saveGate = new SemaphoreSlim(1, 1);
-        private readonly object _debounceLock = new object();
-        private readonly HashSet<Task> _debounceTasks = new HashSet<Task>();
-
-        private CancellationTokenSource _debounceSource;
-        private byte[] _legacySourcePayload;
-        private int _debounceMs;
-        private int _debounceGeneration;
-        private int _consecutiveFailures;
-        private long _dirtySinceTimestamp;
-        private bool _started;
+        private ItemDatabaseCommitDocument _current;
         private bool _stopped;
 
-        internal ItemDatabaseSyncer(
-            ItemDatabaseEngine engine,
-            string saveKey,
-            string legacyBackupKey)
+        public string StoreId => _current?.storeId;
+        public long CommittedRevision => _current?.state.revision ?? 0;
+        public bool RequiresRecovery { get; private set; }
+
+        internal ItemDatabaseSyncer(IItemDatabaseSnapshotTransport transport, string saveKey)
         {
-            _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+            _transport = transport ?? throw new ArgumentNullException(nameof(transport));
             _saveKey = string.IsNullOrWhiteSpace(saveKey)
-                ? throw new ArgumentException("Save key is required.", nameof(saveKey))
+                ? throw new ArgumentException("A save key is required.", nameof(saveKey))
                 : saveKey;
-            _legacyBackupKey = string.IsNullOrWhiteSpace(legacyBackupKey)
-                ? throw new ArgumentException(
-                    "Legacy backup key is required.",
-                    nameof(legacyBackupKey)
-                )
-                : legacyBackupKey;
-            _debounceMs = 500;
         }
 
-        internal void StartAutoSync(int debounceMs = 500)
+        internal async Task<ItemDatabaseState> LoadAsync(CancellationToken ct = default)
         {
-            if (_started || _stopped) return;
-
-            _debounceMs = Math.Max(50, debounceMs);
-            _started = true;
-            _engine.MutationCommitted += HandleMutationCommitted;
-            if (_engine.IsDirty)
+            if (_stopped) throw new InvalidOperationException("Inventory persistence is stopped.");
+            ItemDatabaseCommitDocument newest = null;
+            var revisions = new Dictionary<long, string>();
+            for (int slot = 0; slot < SnapshotSlots; slot++)
             {
-                MarkDirtyStarted();
-                ScheduleDebouncedSync(_debounceMs);
-            }
-        }
-
-        internal void Stop()
-        {
-            if (_stopped) return;
-
-            _stopped = true;
-            _engine.MutationCommitted -= HandleMutationCommitted;
-            _lifetimeSource.Cancel();
-            lock (_debounceLock)
-            {
-                _debounceSource?.Cancel();
-            }
-        }
-
-        internal async Task StopAsync()
-        {
-            Stop();
-            Task[] debounceTasks;
-            lock (_debounceLock)
-            {
-                debounceTasks = new Task[_debounceTasks.Count];
-                _debounceTasks.CopyTo(debounceTasks);
+                string key = SlotKey(slot);
+                if (!await _transport.ExistsAsync(key, ct)) continue;
+                ItemDatabaseStoredEnvelope envelope = await _transport.ReadAsync(key, ct);
+                ItemDatabaseCommitDocument document = envelope?.Decode()
+                    ?? throw new ItemDatabaseException($"Snapshot '{key}' could not be decoded. No data was overwritten.");
+                if (document.state.revision % SnapshotSlots != slot)
+                {
+                    throw new ItemDatabaseException("Snapshot revision/slot mismatch. Recovery is required.");
+                }
+                if (newest != null && newest.storeId != document.storeId)
+                {
+                    throw new ItemDatabaseException("Conflicting inventory store identities. Recovery is required.");
+                }
+                revisions.Add(document.state.revision, envelope.checksum);
+                if (newest == null || document.state.revision > newest.state.revision) newest = document;
             }
 
-            if (debounceTasks.Length == 0) return;
-            try
+            if (newest == null)
             {
-                await Task.WhenAll(debounceTasks);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        }
-
-        internal async Task<ItemDatabaseState> LoadAsync(
-            CancellationToken ct = default)
-        {
-            DataSyncDirector director = await WaitForDataSyncDirectorAsync(ct);
-            bool saveExists = await director.ExistsStrictAsync(_saveKey, ct);
-            ct.ThrowIfCancellationRequested();
-            if (!saveExists)
-            {
-                QuickLog.Info<ItemDatabaseSyncer>(
-                    "No existing save found — starting with empty inventory"
-                );
-                return new ItemDatabaseState();
-            }
-
-            try
-            {
-                DataSyncLoadResult<ItemDatabaseState> loadResult = await director
-                    .LoadStrictWithPayloadAsync<ItemDatabaseState>(
-                        _saveKey,
-                        ct
+                if (await _transport.ExistsAsync(_saveKey, ct))
+                {
+                    throw new ItemDatabaseException(
+                        "An older inventory save exists without the current commit format. "
+                        + "No migration or reset was performed. Preserve it and explicitly choose how to proceed."
                     );
-                ItemDatabaseState state = loadResult.Data;
-
-                state ??= new ItemDatabaseState();
-                state.items ??= new System.Collections.Generic.List<InventoryItem>();
-                state.tags ??= new System.Collections.Generic.List<InventoryTagEntry>();
-                state.quarantine ??=
-                    new System.Collections.Generic.List<QuarantinedInventoryItem>();
-                if (state.requiresLegacyBackup)
-                {
-                    _legacySourcePayload = loadResult.Payload;
-                    if (_legacySourcePayload == null)
-                    {
-                        throw new ItemDatabaseException(
-                            "DataSync did not expose the exact payload selected for "
-                            + "Item Database migration. Initialization was aborted."
-                        );
-                    }
                 }
-                else
-                {
-                    _legacySourcePayload = null;
-                }
-
-                QuickLog.Info<ItemDatabaseSyncer>(
-                    "Loaded {0} items, {1} tags from persistent storage",
-                    state.items.Count,
-                    state.tags.Count
-                );
-                return state;
+                newest = new ItemDatabaseCommitDocument { storeId = Guid.NewGuid().ToString("N") };
+                ct.ThrowIfCancellationRequested();
+                await WriteAndVerifyAsync(newest);
             }
-            catch (SaveNotFoundException exception)
+            else if (newest.state.revision >= SnapshotSlots - 1 && revisions.Count != SnapshotSlots)
             {
-                throw new ItemDatabaseException(
-                    $"Item Database save '{_saveKey}' exists but could not be decoded "
-                    + $"or migrated. Original data was left untouched. {exception.Message}"
-                );
+                throw new ItemDatabaseException("An inventory snapshot generation is missing. Recovery is required.");
             }
-        }
-
-        internal async Task ForceSyncAsync(
-            CancellationToken ct = default)
-        {
-            long targetVersion = _engine.MutationVersion;
-            while (_engine.AcknowledgedVersion < targetVersion)
+            else
             {
                 ct.ThrowIfCancellationRequested();
-                await SyncOnceAsync(ct, ct);
+                // A previous write may have reached readback without acknowledging its flush.
+                // Re-establish write acknowledgement before exposing recovered receipts as durable.
+                await WriteAndVerifyAsync(newest);
             }
+
+            _current = newest;
+            RequiresRecovery = false;
+            return newest.state;
         }
 
-        private void HandleMutationCommitted(long version)
+        internal async Task<IReadOnlyList<ItemDatabaseRecoverySnapshot>> InspectSnapshotsAsync(CancellationToken ct = default)
         {
-            if (_stopped) return;
-            MarkDirtyStarted();
-            ScheduleDebouncedSync(_debounceMs);
-        }
-
-        private void ScheduleDebouncedSync(
-            int delayMs,
-            bool enforceMaximumDirtyDelay = true)
-        {
-            lock (_debounceLock)
+            var snapshots = new List<ItemDatabaseRecoverySnapshot>();
+            for (int slot = 0; slot < SnapshotSlots; slot++)
             {
-                if (_stopped) return;
-
-                _debounceSource?.Cancel();
-                _debounceSource?.Dispose();
-                _debounceSource = CancellationTokenSource.CreateLinkedTokenSource(
-                    _lifetimeSource.Token
-                );
-                int generation = ++_debounceGeneration;
-                Task debounceTask = RunDebouncedSyncAsync(
-                    generation,
-                    enforceMaximumDirtyDelay
-                        ? GetBoundedDelay(delayMs)
-                        : Math.Max(0, delayMs),
-                    _debounceSource.Token
-                );
-                _debounceTasks.Add(debounceTask);
-                _ = RemoveDebounceTaskWhenCompleteAsync(debounceTask);
-            }
-        }
-
-        private async Task RemoveDebounceTaskWhenCompleteAsync(Task task)
-        {
-            try
-            {
-                await task;
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception exception)
-            {
-                QuickLog.Error<ItemDatabaseSyncer>(
-                    "Debounced sync task faulted outside its retry loop: {0}",
-                    exception
-                );
-            }
-            finally
-            {
-                lock (_debounceLock)
+                string key = SlotKey(slot);
+                try
                 {
-                    _debounceTasks.Remove(task);
-                }
-            }
-        }
-
-        private async Task RunDebouncedSyncAsync(
-            int generation,
-            int delayMs,
-            CancellationToken cancellationToken)
-        {
-            try
-            {
-                await Task.Delay(delayMs, cancellationToken);
-                if (!_engine.IsDirty) return;
-
-                await SyncOnceAsync(
-                    cancellationToken,
-                    _lifetimeSource.Token
-                );
-                _consecutiveFailures = 0;
-
-                lock (_debounceLock)
-                {
-                    if (!_engine.IsDirty)
+                    if (!await _transport.ExistsAsync(key, ct)) continue;
+                    ItemDatabaseStoredEnvelope envelope = await _transport.ReadAsync(key, ct);
+                    ItemDatabaseCommitDocument document = envelope?.Decode()
+                        ?? throw new ItemDatabaseException("Snapshot cannot be decoded.");
+                    if (document.state.revision % SnapshotSlots != slot)
                     {
-                        Interlocked.Exchange(ref _dirtySinceTimestamp, 0);
+                        throw new ItemDatabaseException("Snapshot revision does not match its slot.");
                     }
-
-                    if (generation == _debounceGeneration && _engine.IsDirty)
-                    {
-                        ScheduleDebouncedSync(_debounceMs);
-                    }
+                    snapshots.Add(new ItemDatabaseRecoverySnapshot(key, document.state.revision, envelope.checksum));
                 }
-            }
-            catch (OperationCanceledException)
-                when (cancellationToken.IsCancellationRequested
-                    || _lifetimeSource.IsCancellationRequested)
-            {
-            }
-            catch (Exception exception)
-            {
-                _consecutiveFailures = Math.Min(_consecutiveFailures + 1, 6);
-                int retryDelay = Math.Min(
-                    _debounceMs * (1 << _consecutiveFailures),
-                    30000
-                );
-                QuickLog.Error<ItemDatabaseSyncer>(
-                    "Sync failed; retrying in {0} ms: {1}",
-                    retryDelay,
-                    exception
-                );
-
-                lock (_debounceLock)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception exception)
                 {
-                    if (generation == _debounceGeneration && !_stopped)
-                    {
-                        ScheduleDebouncedSync(
-                            retryDelay,
-                            enforceMaximumDirtyDelay: false
-                        );
-                    }
+                    snapshots.Add(new ItemDatabaseRecoverySnapshot(key, -1, null, exception.Message));
                 }
             }
+            return snapshots.AsReadOnly();
         }
 
-        private async Task SyncOnceAsync(
-            CancellationToken waitCancellationToken,
-            CancellationToken writeCancellationToken)
+        internal ItemDatabaseWriteContext CreateContext(string operationId = null)
         {
-            await _saveGate.WaitAsync(waitCancellationToken);
-            try
-            {
-                if (!_engine.IsDirty) return;
-
-                ItemDatabaseSnapshot snapshot = _engine.CaptureSnapshot();
-                bool backupCompleted = await EnsureLegacyBackupAsync(
-                    snapshot.State,
-                    writeCancellationToken
-                );
-                if (backupCompleted)
-                {
-                    snapshot.State.requiresLegacyBackup = false;
-                }
-
-                QuickLog.Debug<ItemDatabaseSyncer>(
-                    "Syncing {0} items, {1} tags → DataSync key '{2}'",
-                    snapshot.State.items.Count,
-                    snapshot.State.tags.Count,
-                    _saveKey
-                );
-
-                DataSyncDirector director = await WaitForDataSyncDirectorAsync(
-                    writeCancellationToken
-                );
-                await director.SaveStrictAsync(
-                    _saveKey,
-                    snapshot.State,
-                    writeCancellationToken
-                );
-
-                _engine.AcknowledgePersisted(snapshot.Version, backupCompleted);
-                if (backupCompleted) _legacySourcePayload = null;
-                if (!_engine.IsDirty)
-                {
-                    Interlocked.Exchange(ref _dirtySinceTimestamp, 0);
-                }
-                QuickLog.Info<ItemDatabaseSyncer>(
-                    "Sync complete — {0} items persisted at revision {1}",
-                    snapshot.State.items.Count,
-                    snapshot.Version
-                );
-            }
-            finally
-            {
-                _saveGate.Release();
-            }
+            if (_current == null) throw new InvalidOperationException("Inventory persistence has not loaded.");
+            return new ItemDatabaseWriteContext(StoreId, CommittedRevision, operationId ?? Guid.NewGuid().ToString("N"));
         }
 
-        private async Task<bool> EnsureLegacyBackupAsync(
+        internal ItemDatabaseCommitReceipt FindReceipt(string operationId)
+        {
+            if (_current == null) return null;
+            foreach (ItemDatabaseCommitReceipt receipt in _current.receipts)
+            {
+                if (receipt.operationId == operationId) return receipt;
+            }
+            return null;
+        }
+
+        internal async Task PersistAsync(
             ItemDatabaseState state,
-            CancellationToken cancellationToken)
+            ItemDatabaseCommitReceipt receipt)
         {
-            if (state == null || !state.requiresLegacyBackup) return false;
-
-            DataSyncDirector director = await WaitForDataSyncDirectorAsync(
-                cancellationToken
-            );
-            if (_legacySourcePayload == null)
+            if (_stopped || RequiresRecovery || _current == null)
             {
-                throw new ItemDatabaseException(
-                    "The exact legacy payload is unavailable. V2 save was aborted."
-                );
+                throw new InvalidOperationException("Inventory persistence is unavailable; reload is required.");
+            }
+            if (state.revision != checked(CommittedRevision + 1))
+            {
+                throw new InvalidOperationException("Inventory persistence rejected an out-of-order revision.");
             }
 
-            byte[] originalBytes = (byte[])_legacySourcePayload.Clone();
-            await director.EnsureExactPayloadStrictAsync(
-                _legacyBackupKey,
-                originalBytes,
-                cancellationToken
-            );
-
-            QuickLog.Info<ItemDatabaseSyncer>(
-                "Verified legacy backup at DataSync key '{0}'",
-                _legacyBackupKey
-            );
-            return true;
-        }
-
-        private static async Task<DataSyncDirector> WaitForDataSyncDirectorAsync(
-            CancellationToken cancellationToken)
-        {
-            await ItemDatabaseTaskUtility.WaitAsync(
-                DataSyncDirector.ReadyTask,
-                cancellationToken
-            );
-
-            const int maxYieldCount = 300;
-            for (int i = 0; i < maxYieldCount; i++)
+            var next = new ItemDatabaseCommitDocument
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (DataSyncDirector.Instance != null) return DataSyncDirector.Instance;
-                await Task.Yield();
+                storeId = StoreId,
+                state = state,
+                receipts = new List<ItemDatabaseCommitReceipt>(_current.receipts)
+            };
+            if (receipt != null) next.receipts.Add(receipt);
+            while (next.receipts.Count > ItemDatabaseLimits.MaxReceipts) next.receipts.RemoveAt(0);
+            next.Validate();
+            try
+            {
+                await WriteAndVerifyAsync(next);
+                _current = next;
             }
-
-            throw new ItemDatabaseException(
-                "DataSync reported ready but no active DataSyncDirector exists."
-            );
+            catch
+            {
+                RequiresRecovery = true;
+                throw;
+            }
         }
 
-        private void MarkDirtyStarted()
+        private async Task WriteAndVerifyAsync(ItemDatabaseCommitDocument document)
         {
-            long now = Stopwatch.GetTimestamp();
-            Interlocked.CompareExchange(ref _dirtySinceTimestamp, now, 0);
+            ItemDatabaseStoredEnvelope envelope = ItemDatabaseStoredEnvelope.Create(document);
+            string key = SlotKey((int)(document.state.revision % SnapshotSlots));
+            // Once persistence starts, caller cancellation cannot safely imply rollback.
+            await _transport.WriteAsync(key, envelope, CancellationToken.None);
+            ItemDatabaseStoredEnvelope readback = await _transport.ReadAsync(key, CancellationToken.None);
+            ItemDatabaseCommitDocument verified = readback?.Decode();
+            if (verified == null || readback.checksum != envelope.checksum
+                || verified.storeId != document.storeId || verified.state.revision != document.state.revision)
+            {
+                throw new ItemDatabaseException("Inventory commit readback did not match. Reload before retrying.");
+            }
         }
 
-        private int GetBoundedDelay(int requestedDelayMs)
+        internal Task ForceSyncAsync(CancellationToken ct = default)
         {
-            long dirtySince = Interlocked.Read(ref _dirtySinceTimestamp);
-            if (dirtySince == 0) return Math.Max(0, requestedDelayMs);
-
-            double elapsedMilliseconds = (Stopwatch.GetTimestamp() - dirtySince)
-                * 1000d / Stopwatch.Frequency;
-            int remainingMilliseconds = Math.Max(
-                0,
-                MaxDirtyDurationMs - (int)elapsedMilliseconds
-            );
-            return Math.Min(
-                Math.Max(0, requestedDelayMs),
-                remainingMilliseconds
-            );
+            ct.ThrowIfCancellationRequested();
+            if (RequiresRecovery) throw new ItemDatabaseException("Inventory storage requires recovery.");
+            return Task.CompletedTask;
         }
 
+        internal Task StopAsync()
+        {
+            _stopped = true;
+            return Task.CompletedTask;
+        }
+
+        private string SlotKey(int slot) => $"{_saveKey}.commit.{slot}";
     }
 }

@@ -386,7 +386,7 @@ namespace Com.Scheherazade.Common.DataSync
 
         #region Bootstrap
 
-#if !CREATIVE_CORE_GAME
+#if !CREATIVE_CORE_GAME && !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
 #endif
         private static void Bootstrap()
@@ -425,6 +425,12 @@ namespace Com.Scheherazade.Common.DataSync
                 ct,
                 () => SaveInternalAsync(key, data, ct, true)
             );
+        }
+
+        /// <summary>Strict convergence plus successful adapter write acknowledgements; readback cannot mask a write/flush error.</summary>
+        public Task SaveStrictAcknowledgedAsync<T>(string key, T data, CancellationToken ct = default)
+        {
+            return RunWithKeyLockAsync(key, ct, () => SaveInternalAsync(key, data, ct, true, true));
         }
 
         public Task<T> LoadAsync<T>(string key, CancellationToken ct = default)
@@ -583,7 +589,8 @@ namespace Com.Scheherazade.Common.DataSync
             string key,
             T data,
             CancellationToken ct,
-            bool requireAllConfiguredGroups
+            bool requireAllConfiguredGroups,
+            bool requireWriteAcknowledgement = false
         )
         {
             await RefreshAdapterAvailabilityAsync(ct);
@@ -616,7 +623,8 @@ namespace Com.Scheherazade.Common.DataSync
                     encodedBytes,
                     _configuredSaveOrder ?? saveGroups,
                     _configuredLoadOrder ?? _loadOrderGroups,
-                    ct
+                    ct,
+                    requireWriteAcknowledgement
                 );
                 QuickLog.Info<DataSyncDirector>(
                     "Strictly saved key '{0}' with configured load convergence.",
@@ -726,7 +734,8 @@ namespace Com.Scheherazade.Common.DataSync
             byte[] payload,
             ISaveAdapter[][] configuredSaveGroups,
             ISaveAdapter[][] configuredLoadGroups,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            bool requireWriteAcknowledgement = false)
         {
             ValidateStrictWriteArguments(
                 key,
@@ -765,7 +774,8 @@ namespace Com.Scheherazade.Common.DataSync
                     adapter,
                     key,
                     payload,
-                    cancellationToken
+                    cancellationToken,
+                    requireWriteAcknowledgement
                 );
                 verifiedAdapters.Add(adapter);
             }
@@ -781,7 +791,8 @@ namespace Com.Scheherazade.Common.DataSync
                     configuredSaveGroups[groupIndex],
                     groupIndex,
                     verifiedAdapters,
-                    cancellationToken
+                    cancellationToken,
+                    requireWriteAcknowledgement
                 );
                 selectedWriters.Add(writer);
             }
@@ -884,7 +895,8 @@ namespace Com.Scheherazade.Common.DataSync
             ISaveAdapter[] group,
             int groupIndex,
             HashSet<ISaveAdapter> verifiedAdapters,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool requireWriteAcknowledgement = false)
         {
             var failures = new List<Exception>();
             foreach (ISaveAdapter adapter in group)
@@ -898,7 +910,8 @@ namespace Com.Scheherazade.Common.DataSync
                         adapter,
                         key,
                         payload,
-                        cancellationToken
+                        cancellationToken,
+                        requireWriteAcknowledgement
                     );
                     verifiedAdapters.Add(adapter);
                     return adapter;
@@ -925,7 +938,8 @@ namespace Com.Scheherazade.Common.DataSync
             ISaveAdapter adapter,
             string key,
             byte[] payload,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool requireWriteAcknowledgement = false)
         {
             EnsureStrictAdapterCapability(adapter, "write");
             Exception writeFailure = null;
@@ -942,6 +956,15 @@ namespace Com.Scheherazade.Common.DataSync
             catch (Exception exception)
             {
                 writeFailure = exception;
+            }
+
+            if (requireWriteAcknowledgement && writeFailure != null)
+            {
+                throw new SaveAdapterException(
+                    adapter.AdapterId,
+                    "The adapter did not acknowledge the write/flush. Readback cannot establish durability.",
+                    writeFailure
+                );
             }
 
             try

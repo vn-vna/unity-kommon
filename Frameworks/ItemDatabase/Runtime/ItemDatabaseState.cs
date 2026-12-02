@@ -6,7 +6,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
 {
     /// <summary>
     /// Full persistent state of the item database.
-    /// Saved via DataSyncDirector.SaveAsync("item_db", state).
+    /// Included in the checksummed rotating commit snapshots owned by ItemDatabaseSyncer.
     /// </summary>
     [Serializable]
     [CurrentDataVersion("2.0.0")]

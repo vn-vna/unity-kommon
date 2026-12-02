@@ -23,10 +23,6 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         private const string SaveKey = "item_db";
 
-        private const string LegacyBackupKey = "item_db.v1.backup";
-
-        private const int AutoSyncDebounceMs = 500;
-
         private const int QuitFlushTimeoutMs = 5000;
 
         #endregion
@@ -86,6 +82,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
         private bool _isStopping;
         private bool _quitRequested;
         private bool _allowQuit;
+        private int _generation;
+        private readonly SemaphoreSlim _reloadGate = new SemaphoreSlim(1, 1);
 
         #endregion
 
@@ -109,6 +107,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
             if (Instance == this)
             {
                 _isStopping = true;
+                _generation++;
                 _lifetimeSource?.Cancel();
                 SetState(ItemDatabaseLifecycleState.Stopping);
                 _shutdownTask ??= ShutdownAsync();
@@ -125,7 +124,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
                 return;
             }
 
-            _ = ExpireNowAsync();
+            _ = ExpireOnResumeAsync();
         }
 
         private void OnApplicationQuit()
@@ -137,7 +136,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         #region Bootstrap
 
-#if !CREATIVE_CORE_GAME
+#if !CREATIVE_CORE_GAME && !CREATIVE_SIMULATOR_BUILD
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
 #endif
         private static void Bootstrap()
@@ -207,6 +206,79 @@ namespace Com.Scheherazade.Common.ItemDatabase
             ));
         }
 
+        public async Task<ItemOperationResult> AddItemAsync(
+            AddItemRequest request,
+            ItemDatabaseWriteContext context,
+            CancellationToken ct = default)
+        {
+            if (!await WaitUntilReadyAsync(ct)) return CreateUnavailableResult();
+            return await _commitQueue.EnqueueAsync(new AddOperation(request, _pipeline, ct, context));
+        }
+
+        public ItemDatabaseWriteContext CreateWriteContext(string operationId = null)
+        {
+            if (!IsReady) throw new ItemDatabaseException("Inventory is not ready for writes.");
+            return _syncer.CreateContext(operationId);
+        }
+
+        public ItemOperationResult GetOperationResult(string operationId)
+        {
+            return _syncer?.FindReceipt(operationId)?.Restore(_syncer.StoreId);
+        }
+
+        public Task<IReadOnlyList<ItemDatabaseRecoverySnapshot>> InspectRecoverySnapshotsAsync(CancellationToken ct = default)
+        {
+            var reader = new ItemDatabaseSyncer(new DataSyncItemDatabaseTransport(), SaveKey);
+            return reader.InspectSnapshotsAsync(ct);
+        }
+
+        public async Task<ItemOperationResult> ConsumeByItemIdAsync(
+            string itemId,
+            int quantity,
+            ItemDatabaseWriteContext? context = null,
+            CancellationToken ct = default)
+        {
+            if (!await WaitUntilReadyAsync(ct)) return CreateUnavailableResult();
+            return await _commitQueue.EnqueueAsync(new ConsumeOperation(itemId, quantity, ct, context));
+        }
+
+        public async Task<ItemOperationResult> ExecuteExchangeAsync(
+            InventoryExchangeRequest request,
+            ItemDatabaseWriteContext context,
+            CancellationToken ct = default)
+        {
+            if (!await WaitUntilReadyAsync(ct)) return CreateUnavailableResult();
+            return await _commitQueue.EnqueueAsync(new ExchangeOperation(request, _pipeline, ct, context));
+        }
+
+        public ItemOperationResult PreviewExchange(InventoryExchangeRequest request)
+        {
+            if (!IsReady) return CreateUnavailableResult();
+            return _engine.CreateWorkingCopy().ApplyExchange(request);
+        }
+
+        public async Task ReloadAsync(CancellationToken ct = default)
+        {
+            await _reloadGate.WaitAsync(ct);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                if (_isStopping) throw new ItemDatabaseException("Inventory is stopping.");
+                _generation++;
+                SetState(ItemDatabaseLifecycleState.Initializing);
+                _expiryScheduler?.Stop();
+                if (_commitQueue != null) await _commitQueue.StopAsync();
+                if (_syncer != null) await _syncer.StopAsync();
+                _lifetimeSource.Token.ThrowIfCancellationRequested();
+                _readySource.TrySetResult(false);
+                _readySource = CreateReadySource();
+                _initializationSource = CreateInitializationSource();
+                _initializationTask = InitializeAsync(_lifetimeSource.Token);
+                await _initializationTask;
+            }
+            finally { _reloadGate.Release(); }
+        }
+
         public async Task RemoveItemAsync(string key, CancellationToken ct = default)
         {
             ItemOperationResult result = await TryRemoveItemAsync(key, ct);
@@ -215,13 +287,15 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         public async Task<ItemOperationResult> TryRemoveItemAsync(
             string key,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
         {
             if (!await WaitUntilReadyAsync(ct)) return CreateUnavailableResult();
             return await _commitQueue.EnqueueAsync(new RemoveOperation(
                 key,
                 _pipeline,
-                ct
+                ct,
+                context
             ));
         }
 
@@ -240,7 +314,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
             string key,
             Type tagDefinitionType,
             ITagData data,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
         {
             CapturedTagData capturedData = ItemTagDataSerializer.Capture(data);
             if (capturedData.TagDefinitionType != tagDefinitionType)
@@ -258,7 +333,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
                 tagDefinitionType,
                 capturedData,
                 _pipeline,
-                ct
+                ct,
+                context
             ));
         }
 
@@ -271,26 +347,30 @@ namespace Com.Scheherazade.Common.ItemDatabase
         public async Task<ItemOperationResult> TryRemoveTagAsync(
             string key,
             Type tagDefinitionType,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
         {
             if (!await WaitUntilReadyAsync(ct)) return CreateUnavailableResult();
             return await _commitQueue.EnqueueAsync(new RemoveTagOperation(
                 key,
                 tagDefinitionType,
-                ct
+                ct,
+                context
             ));
         }
 
         public async Task<ItemOperationResult> RemoveQuantityAsync(
             string key,
             int quantity,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ItemDatabaseWriteContext? context = null)
         {
             if (!await WaitUntilReadyAsync(ct)) return CreateUnavailableResult();
             return await _commitQueue.EnqueueAsync(new RemoveQuantityOperation(
                 key,
                 quantity,
-                ct
+                ct,
+                context
             ));
         }
 
@@ -316,8 +396,10 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         private async Task InitializeAsync(CancellationToken cancellationToken)
         {
+            ItemDatabaseSyncer pendingSyncer = null;
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 _config = ItemDatabaseConfiguration.LoadCanonical();
                 if (_config == null)
                 {
@@ -328,25 +410,42 @@ namespace Com.Scheherazade.Common.ItemDatabase
                     return;
                 }
 
-                _definitionLookup = _config.BuildDefinitionLookup();
-                _pipeline = InventoryMiddlewarePipeline.FromConfig(_config);
-                _engine = new ItemDatabaseEngine(_definitionLookup);
-                _commitQueue = new ItemDatabaseCommitQueue(_engine);
-                _commitQueue.Start();
-                _syncer = new ItemDatabaseSyncer(
-                    _engine,
-                    SaveKey,
-                    LegacyBackupKey
+                Dictionary<string, ItemDefinition> definitions = _config.BuildDefinitionLookup();
+                InventoryMiddlewarePipeline pipeline = InventoryMiddlewarePipeline.FromConfig(_config);
+                var engine = new ItemDatabaseEngine(definitions);
+                pendingSyncer = new ItemDatabaseSyncer(
+                    new DataSyncItemDatabaseTransport(),
+                    SaveKey
                 );
 
-                ItemDatabaseState state = await _syncer.LoadAsync(
+                ItemDatabaseState state = await pendingSyncer.LoadAsync(
                     cancellationToken
                 );
                 cancellationToken.ThrowIfCancellationRequested();
-                _engine.Hydrate(state);
+                engine.Hydrate(state);
                 cancellationToken.ThrowIfCancellationRequested();
 
-                _syncer.StartAutoSync(AutoSyncDebounceMs);
+                if (engine.IsDirty)
+                {
+                    engine.SetPreparedRevision(checked(state.revision + 1));
+                    await pendingSyncer.PersistAsync(engine.CaptureSnapshot().State, null);
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_isStopping) return;
+                _definitionLookup = definitions;
+                _pipeline = pipeline;
+                _engine = engine;
+                _syncer = pendingSyncer;
+                pendingSyncer = null;
+                _commitQueue = new ItemDatabaseCommitQueue(_engine, _syncer);
+                int generation = _generation;
+                _commitQueue.PersistenceFailed += exception =>
+                {
+                    if (_isStopping || generation != _generation) return;
+                    _expiryScheduler?.Stop();
+                    SetState(ItemDatabaseLifecycleState.RecoveryRequired, exception);
+                };
+                _commitQueue.Start();
                 _expiryScheduler = new ItemDatabaseExpiryScheduler(
                     _engine,
                     ExpireNowInternalAsync
@@ -377,17 +476,21 @@ namespace Com.Scheherazade.Common.ItemDatabase
                     exception
                 );
                 CompleteInitialization(
-                    ItemDatabaseLifecycleState.Failed,
+                    ItemDatabaseLifecycleState.RecoveryRequired,
                     exception
                 );
+            }
+            finally
+            {
+                if (pendingSyncer != null) await pendingSyncer.StopAsync();
             }
         }
 
         private async Task StopServicesAfterFailedInitializationAsync()
         {
             _expiryScheduler?.Stop();
-            if (_syncer != null) await _syncer.StopAsync();
             if (_commitQueue != null) await _commitQueue.StopAsync();
+            if (_syncer != null) await _syncer.StopAsync();
         }
 
         private static TaskCompletionSource<bool> CreateReadySource()
@@ -424,6 +527,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
                     _readySource.TrySetResult(false);
                     break;
                 case ItemDatabaseLifecycleState.Failed:
+                case ItemDatabaseLifecycleState.RecoveryRequired:
                     _readySource.TrySetException(
                         exception ?? new ItemDatabaseException(
                             "Item Database initialization failed."
@@ -464,14 +568,16 @@ namespace Com.Scheherazade.Common.ItemDatabase
             }
         }
 
-        private static async Task<bool> WaitUntilReadyAsync(
+        private async Task<bool> WaitUntilReadyAsync(
             CancellationToken cancellationToken)
         {
+            int generation = _generation;
             bool ready = await ItemDatabaseTaskUtility.WaitAsync(
                 ReadyTask,
                 cancellationToken
             );
             return ready
+                && generation == _generation
                 && State == ItemDatabaseLifecycleState.Ready
                 && Instance != null
                 && Instance.IsReady;
@@ -479,6 +585,10 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         private ItemOperationResult CreateUnavailableResult()
         {
+            if (State == ItemDatabaseLifecycleState.RecoveryRequired)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.RecoveryRequired, "Reload inventory to resolve the storage outcome.");
+            }
             return _config == null
                 ? ItemOperationResult.Disabled()
                 : ItemOperationResult.Unavailable(
@@ -508,6 +618,15 @@ namespace Com.Scheherazade.Common.ItemDatabase
                     "Lifecycle flush failed: {0}",
                     exception
                 );
+            }
+        }
+
+        private async Task ExpireOnResumeAsync()
+        {
+            try { if (IsReady) await ExpireNowAsync(); }
+            catch (Exception exception)
+            {
+                QuickLog.Error<ItemDatabaseDirector>("Inventory resume expiry failed: {0}", exception);
             }
         }
 
@@ -574,7 +693,10 @@ namespace Com.Scheherazade.Common.ItemDatabase
             {
                 await StopServicesAsync();
                 _lifetimeSource?.Dispose();
-                CompleteInitialization(ItemDatabaseLifecycleState.Stopped);
+                if (Instance == null || Instance == this)
+                {
+                    CompleteInitialization(ItemDatabaseLifecycleState.Stopped);
+                }
             }
         }
 
@@ -603,6 +725,14 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         private async Task StopServicesAsync()
         {
+            if (_commitQueue != null)
+            {
+                try { await _commitQueue.StopAsync(); }
+                catch (Exception exception)
+                {
+                    QuickLog.Error<ItemDatabaseDirector>("Inventory writer stop failed: {0}", exception);
+                }
+            }
             if (_syncer != null)
             {
                 try
@@ -616,19 +746,6 @@ namespace Com.Scheherazade.Common.ItemDatabase
                         exception
                     );
                 }
-            }
-
-            if (_commitQueue == null) return;
-            try
-            {
-                await _commitQueue.StopAsync();
-            }
-            catch (Exception exception)
-            {
-                QuickLog.Error<ItemDatabaseDirector>(
-                    "Item Database commit queue stop failed: {0}",
-                    exception
-                );
             }
         }
 

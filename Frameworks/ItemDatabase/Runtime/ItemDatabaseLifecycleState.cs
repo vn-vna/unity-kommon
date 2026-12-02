@@ -10,7 +10,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
         Ready,
         Failed,
         Stopping,
-        Stopped
+        Stopped,
+        RecoveryRequired
     }
 
     public sealed class ItemDatabaseInitializationResult

@@ -10,22 +10,23 @@ namespace Com.Scheherazade.Common.ItemDatabase
     /// Mutable tag objects never escape this class; immutable JSON is stored
     /// internally and deserialized into defensive copies for callers.
     /// </summary>
-    public class ItemDatabaseEngine
+    public partial class ItemDatabaseEngine
     {
         internal event Action<long> MutationCommitted;
 
         private readonly object _stateLock = new object();
         private readonly Dictionary<string, ItemDefinition> _definitions;
-        private readonly Dictionary<string, InventoryItem> _items
+        private Dictionary<string, InventoryItem> _items
             = new Dictionary<string, InventoryItem>(StringComparer.Ordinal);
-        private readonly Dictionary<string, Dictionary<Type, string>> _tags
+        private Dictionary<string, Dictionary<Type, string>> _tags
             = new Dictionary<string, Dictionary<Type, string>>(StringComparer.Ordinal);
-        private readonly List<QuarantinedInventoryItem> _quarantine
+        private List<QuarantinedInventoryItem> _quarantine
             = new List<QuarantinedInventoryItem>();
 
         private long _mutationVersion;
         private long _acknowledgedVersion;
         private bool _requiresLegacyBackup;
+        private readonly Func<DateTime> _utcNow;
 
         public ItemDatabaseEngine()
             : this(new Dictionary<string, ItemDefinition>(StringComparer.Ordinal))
@@ -33,8 +34,10 @@ namespace Com.Scheherazade.Common.ItemDatabase
         }
 
         internal ItemDatabaseEngine(
-            IReadOnlyDictionary<string, ItemDefinition> definitions)
+            IReadOnlyDictionary<string, ItemDefinition> definitions,
+            Func<DateTime> utcNow = null)
         {
+            _utcNow = utcNow ?? (() => DateTime.UtcNow);
             _definitions = new Dictionary<string, ItemDefinition>(
                 StringComparer.Ordinal
             );
@@ -55,7 +58,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
             lock (_stateLock)
             {
                 if (!_items.TryGetValue(key, out InventoryItem item)
-                    || IsExpiredLocked(key, DateTime.UtcNow))
+                    || IsExpiredLocked(key, _utcNow()))
                 {
                     return null;
                 }
@@ -75,7 +78,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
             {
                 lock (_stateLock)
                 {
-                    DateTime nowUtc = DateTime.UtcNow;
+                    DateTime nowUtc = _utcNow();
                     int count = 0;
                     foreach (string key in _items.Keys)
                     {
@@ -151,7 +154,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
             lock (_stateLock)
             {
                 if (!_items.ContainsKey(key)
-                    || IsExpiredLocked(key, DateTime.UtcNow)
+                    || IsExpiredLocked(key, _utcNow())
                     || !_tags.TryGetValue(key, out Dictionary<Type, string> tagDictionary)
                     || !tagDictionary.TryGetValue(tagDefType, out json))
                 {
@@ -174,7 +177,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
             lock (_stateLock)
             {
                 return _items.ContainsKey(key)
-                    && !IsExpiredLocked(key, DateTime.UtcNow)
+                    && !IsExpiredLocked(key, _utcNow())
                     && _tags.TryGetValue(key, out Dictionary<Type, string> tagDictionary)
                     && tagDictionary.ContainsKey(tagDefType);
             }
@@ -188,7 +191,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
             {
                 if (string.IsNullOrEmpty(key)
                     || !_items.ContainsKey(key)
-                    || IsExpiredLocked(key, DateTime.UtcNow)
+                    || IsExpiredLocked(key, _utcNow())
                     || !_tags.TryGetValue(key, out Dictionary<Type, string> tagDictionary))
                 {
                     return Array.Empty<ITagData>();
@@ -219,7 +222,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
         {
             lock (_stateLock)
             {
-                DateTime nowUtc = DateTime.UtcNow;
+                DateTime nowUtc = _utcNow();
                 var result = new List<InventoryItem>(_items.Count);
                 foreach (KeyValuePair<string, InventoryItem> entry in _items)
                 {
@@ -236,7 +239,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
         {
             lock (_stateLock)
             {
-                DateTime nowUtc = DateTime.UtcNow;
+                DateTime nowUtc = _utcNow();
                 var records = new List<ItemQueryRecord>();
                 foreach (KeyValuePair<string, InventoryItem> entry in _items)
                 {
@@ -303,7 +306,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
                     );
                 }
 
-                if (!_items.Remove(key))
+                if (!_items.ContainsKey(key))
                 {
                     return ItemOperationResult.NoChange(
                         _mutationVersion,
@@ -312,6 +315,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
                 }
 
                 int previousQuantity = GetStackQuantityLocked(key);
+                _items.Remove(key);
                 _tags.Remove(key);
                 committedVersion = IncrementMutationVersionLocked();
                 result = ItemOperationResult.Success(
@@ -413,7 +417,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
                     );
                 }
 
-                if (IsExpiredLocked(key, DateTime.UtcNow))
+                if (IsExpiredLocked(key, _utcNow()))
                 {
                     return ItemOperationResult.Rejected(
                         ItemDatabaseErrorCode.ItemNotFound,
@@ -458,6 +462,10 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         internal ItemOperationResult ApplyRemoveQuantity(string key, int quantity)
         {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidItemKey, "Item key is required.");
+            }
             long committedVersion = 0;
             ItemOperationResult result;
             lock (_stateLock)
@@ -480,7 +488,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
                     );
                 }
 
-                if (IsExpiredLocked(key, DateTime.UtcNow))
+                if (IsExpiredLocked(key, _utcNow()))
                 {
                     return ItemOperationResult.Rejected(
                         ItemDatabaseErrorCode.ItemNotFound,
@@ -597,7 +605,7 @@ namespace Com.Scheherazade.Common.ItemDatabase
             }
         }
 
-internal void Hydrate(ItemDatabaseState state)
+        internal void Hydrate(ItemDatabaseState state)
         {
             state ??= new ItemDatabaseState();
             TagDataRegistry.EnsureInitialized();
@@ -695,11 +703,6 @@ internal void Hydrate(ItemDatabaseState state)
             }
 
             repaired |= RepairStackState(hydratedItems, hydratedTags);
-            repaired |= PurgeExpiredState(
-                hydratedItems,
-                hydratedTags,
-                DateTime.UtcNow
-            );
 
             lock (_stateLock)
             {
@@ -865,7 +868,7 @@ internal void Hydrate(ItemDatabaseState state)
             {
                 var state = new ItemDatabaseState
                 {
-                    savedAtUtc = DateTime.UtcNow.ToString("o"),
+                    savedAtUtc = _utcNow().ToString("o"),
                     revision = _mutationVersion,
                     requiresLegacyBackup = _requiresLegacyBackup
                 };
@@ -970,15 +973,6 @@ internal void Hydrate(ItemDatabaseState state)
             }
 
             StackableTag stackable = FindTagDefinition<StackableTag>(definition);
-            if (stackable == null && request.Quantity != 1)
-            {
-                return ItemOperationResult.Rejected(
-                    ItemDatabaseErrorCode.InvalidQuantity,
-                    $"Non-stackable definition '{request.ItemId}' only accepts quantity 1.",
-                    _mutationVersion
-                );
-            }
-
             int maxStack = stackable?.MaxStack ?? 1;
             if (maxStack <= 0)
             {
@@ -990,13 +984,28 @@ internal void Hydrate(ItemDatabaseState state)
             }
 
             int remaining = request.Quantity;
+            List<InventoryItem> candidates = stackable != null
+                ? FindStackCandidatesLocked(request, incomingTags)
+                : new List<InventoryItem>();
+            long availableCapacity = 0;
+            foreach (InventoryItem candidate in candidates)
+            {
+                availableCapacity += Math.Max(0, maxStack - GetStackQuantityLocked(candidate.key));
+            }
+            long newQuantity = Math.Max(0, (long)remaining - availableCapacity);
+            long requestedStacks = (newQuantity + maxStack - 1) / maxStack;
+            if (requestedStacks > ItemDatabaseLimits.MaxNewStacksPerCommand
+                || _items.Count + requestedStacks > ItemDatabaseLimits.MaxInventoryStacks)
+            {
+                return ItemOperationResult.Rejected(
+                    ItemDatabaseErrorCode.CapacityExceeded,
+                    "The request exceeds inventory stack/work limits.",
+                    _mutationVersion
+                );
+            }
             var deltas = new List<ItemStackDelta>();
             if (stackable != null)
             {
-                List<InventoryItem> candidates = FindStackCandidatesLocked(
-                    request,
-                    incomingTags
-                );
                 foreach (InventoryItem candidate in candidates)
                 {
                     int previousQuantity = GetStackQuantityLocked(candidate.key);
@@ -1071,7 +1080,7 @@ internal void Hydrate(ItemDatabaseState state)
                 );
             }
 
-            if (IsExpiredLocked(key, DateTime.UtcNow))
+            if (IsExpiredLocked(key, _utcNow()))
             {
                 return ItemOperationResult.Rejected(
                     ItemDatabaseErrorCode.ItemNotFound,
@@ -1123,7 +1132,7 @@ internal void Hydrate(ItemDatabaseState state)
                     capturedData.Json,
                     capturedData.DataType
                 ) as ExpirableData;
-                if (expirable == null || expirable.IsExpired)
+                if (expirable == null || expirable.expiresAt <= _utcNow())
                 {
                     return ItemOperationResult.Rejected(
                         ItemDatabaseErrorCode.InvalidTagData,
@@ -1194,7 +1203,7 @@ internal void Hydrate(ItemDatabaseState state)
                         captured.Json,
                         captured.DataType
                     ) as ExpirableData;
-                    if (expiry == null || expiry.IsExpired)
+                    if (expiry == null || expiry.expiresAt <= _utcNow())
                     {
                         failure = ItemOperationResult.Rejected(
                             ItemDatabaseErrorCode.InvalidTagData,
@@ -1216,7 +1225,7 @@ internal void Hydrate(ItemDatabaseState state)
             Dictionary<Type, string> incomingTags)
         {
             var result = new List<InventoryItem>();
-            DateTime nowUtc = DateTime.UtcNow;
+            DateTime nowUtc = _utcNow();
             foreach (KeyValuePair<string, InventoryItem> entry in _items)
             {
                 InventoryItem item = entry.Value;
@@ -1322,6 +1331,11 @@ internal void Hydrate(ItemDatabaseState state)
                 );
 
                 int remaining = quantity - stackable.MaxStack;
+                if ((long)items.Count + ((long)remaining + stackable.MaxStack - 1) / stackable.MaxStack
+                    > ItemDatabaseLimits.MaxInventoryStacks)
+                {
+                    throw new ItemDatabaseException("Persisted inventory exceeds stack limits.");
+                }
                 while (remaining > 0)
                 {
                     int stackQuantity = Math.Min(stackable.MaxStack, remaining);
@@ -1521,7 +1535,7 @@ internal void Hydrate(ItemDatabaseState state)
 
         private long IncrementMutationVersionLocked()
         {
-            return ++_mutationVersion;
+            return _mutationVersion = checked(_mutationVersion + 1);
         }
 
         private void NotifyMutation(long version)

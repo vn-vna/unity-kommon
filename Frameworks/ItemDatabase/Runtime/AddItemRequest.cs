@@ -15,6 +15,9 @@ namespace Com.Scheherazade.Common.ItemDatabase
 
         public DateTime CreatedAtUtc { get; }
 
+        internal bool HasExplicitKey { get; }
+        internal bool HasExplicitCreatedAt { get; }
+
         public IReadOnlyList<ITagData> InitialTags
         {
             get
@@ -47,6 +50,8 @@ namespace Com.Scheherazade.Common.ItemDatabase
         {
             ItemId = itemId;
             Quantity = quantity;
+            HasExplicitKey = !string.IsNullOrWhiteSpace(requestedKey);
+            HasExplicitCreatedAt = createdAtUtc.HasValue;
             RequestedKey = string.IsNullOrWhiteSpace(requestedKey)
                 ? Guid.NewGuid().ToString("N")
                 : requestedKey;

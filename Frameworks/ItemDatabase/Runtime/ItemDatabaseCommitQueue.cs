@@ -1,453 +1,409 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Com.Scheherazade.Common.Logging;
 
 namespace Com.Scheherazade.Common.ItemDatabase
 {
-    internal interface ICommitOperation
-    {
-        void Execute(ItemDatabaseEngine engine);
-
-        void Fail(Exception exception);
-
-        Task<ItemOperationResult> CompletionTask { get; }
-    }
-
-    internal abstract class CommitOperation : ICommitOperation
+    internal abstract class CommitOperation
     {
         private readonly TaskCompletionSource<ItemOperationResult> _completion
-            = new TaskCompletionSource<ItemOperationResult>(
-                TaskCreationOptions.RunContinuationsAsynchronously
-            );
+            = new TaskCompletionSource<ItemOperationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        protected CancellationToken CancellationToken { get; }
+        internal CancellationToken CancellationToken { get; }
+        internal ItemDatabaseWriteContext? Context { get; }
+        internal string OperationId { get; }
+        internal Task<ItemOperationResult> CompletionTask => _completion.Task;
+        internal virtual bool IsBarrier => false;
+        internal virtual bool IsMaintenance => false;
 
-        public Task<ItemOperationResult> CompletionTask => _completion.Task;
-
-        protected CommitOperation(CancellationToken cancellationToken)
+        protected CommitOperation(CancellationToken ct, ItemDatabaseWriteContext? context = null)
         {
-            CancellationToken = cancellationToken;
+            CancellationToken = ct;
+            Context = context;
+            OperationId = context?.OperationId ?? Guid.NewGuid().ToString("N");
         }
 
-        public void Execute(ItemDatabaseEngine engine)
+        internal abstract ItemOperationResult Prepare(ItemDatabaseEngine candidate);
+        internal virtual void AfterCommit(ItemDatabaseEngine engine, ItemOperationResult result) { }
+        protected abstract void Describe(BinaryWriter writer);
+        internal void Complete(ItemOperationResult result) => _completion.TrySetResult(result);
+
+        internal string Fingerprint(ItemDatabaseWriteContext context)
         {
-            if (CancellationToken.IsCancellationRequested)
-            {
-                _completion.TrySetResult(ItemOperationResult.Cancelled());
-                return;
-            }
-
-            try
-            {
-                ItemOperationResult result = Apply(engine);
-                _completion.TrySetResult(result);
-            }
-            catch (OperationCanceledException)
-            {
-                _completion.TrySetResult(ItemOperationResult.Cancelled());
-            }
-            catch (ItemDatabaseException exception)
-            {
-                if (exception.ErrorCode == ItemDatabaseErrorCode.InternalFailure)
-                {
-                    Fail(exception);
-                    return;
-                }
-
-                _completion.TrySetResult(ItemOperationResult.Rejected(
-                    exception.ErrorCode,
-                    exception.Message,
-                    engine.MutationVersion
-                ));
-            }
-            catch (Exception exception)
-            {
-                Fail(exception);
-            }
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+            writer.Write(GetType().Name);
+            writer.Write(context.StoreId);
+            writer.Write(context.ExpectedRevision);
+            Describe(writer);
+            writer.Flush();
+            return ItemDatabaseIntegrity.Hash(Convert.ToBase64String(stream.ToArray()));
         }
 
-        public void Fail(Exception exception)
+        protected static void Text(BinaryWriter writer, string value)
         {
-            _completion.TrySetResult(ItemOperationResult.Failed(exception));
+            writer.Write(value != null);
+            if (value != null) writer.Write(value);
         }
 
-        protected abstract ItemOperationResult Apply(ItemDatabaseEngine engine);
-
-        protected void ThrowIfCancellationRequested()
+        protected static void AddDescription(BinaryWriter writer, AddItemRequest request)
         {
-            CancellationToken.ThrowIfCancellationRequested();
-        }
-
-        protected static void InvokePostCommitSafely(Action callback)
-        {
-            try
+            writer.Write(request != null);
+            if (request == null) return;
+            Text(writer, request.ItemId);
+            writer.Write(request.Quantity);
+            Text(writer, request.CustomName);
+            Text(writer, request.HasExplicitKey ? request.RequestedKey : null);
+            writer.Write(request.HasExplicitCreatedAt);
+            if (request.HasExplicitCreatedAt) writer.Write(request.CreatedAtUtc.Ticks);
+            var tags = new List<CapturedTagData>(request.CapturedTags);
+            tags.Sort((left, right) => string.CompareOrdinal(left.TagDefinitionType.FullName, right.TagDefinitionType.FullName));
+            writer.Write(tags.Count);
+            foreach (CapturedTagData tag in tags)
             {
-                callback?.Invoke();
-            }
-            catch (Exception exception)
-            {
-                QuickLog.Error<ItemDatabaseCommitQueue>(
-                    "Post-commit middleware failed after state was committed: {0}",
-                    exception
-                );
+                Text(writer, tag.TagDefinitionType.AssemblyQualifiedName);
+                Text(writer, tag.Json);
             }
         }
     }
 
     internal sealed class AddOperation : CommitOperation
     {
-        internal AddItemRequest Request { get; }
-
-        internal InventoryMiddlewarePipeline Pipeline { get; }
-
-        internal AddOperation(
-            AddItemRequest request,
-            InventoryMiddlewarePipeline pipeline,
-            CancellationToken cancellationToken)
-            : base(cancellationToken)
+        private readonly AddItemRequest _request;
+        private readonly InventoryMiddlewarePipeline _pipeline;
+        internal AddOperation(AddItemRequest request, InventoryMiddlewarePipeline pipeline, CancellationToken ct,
+            ItemDatabaseWriteContext? context = null) : base(ct, context)
         {
-            Request = request;
-            Pipeline = pipeline;
+            _request = request;
+            _pipeline = pipeline;
         }
-
-        protected override ItemOperationResult Apply(ItemDatabaseEngine engine)
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate)
         {
-            InventoryItem item = Request.CreateInventoryItem(Request.RequestedKey);
-            Pipeline?.BeforeAdd(item);
-            ThrowIfCancellationRequested();
-            ItemOperationResult result = engine.ApplyAdd(Request);
-            if (result.Status == ItemOperationStatus.Succeeded)
+            if (_request != null) _pipeline?.BeforeAdd(_request.CreateInventoryItem(_request.RequestedKey));
+            return candidate.ApplyAdd(_request);
+        }
+        protected override void Describe(BinaryWriter writer) => AddDescription(writer, _request);
+        internal override void AfterCommit(ItemDatabaseEngine engine, ItemOperationResult result)
+        {
+            foreach (ItemStackDelta delta in result.Deltas)
             {
-                foreach (ItemStackDelta delta in result.Deltas)
-                {
-                    InventoryItem? committedItem = engine.GetItem(delta.Key);
-                    if (!committedItem.HasValue) continue;
-
-                    InventoryItem value = committedItem.Value;
-                    InvokePostCommitSafely(() => Pipeline?.AfterAdd(value));
-                }
+                InventoryItem? item = engine.GetItem(delta.Key);
+                if (item.HasValue) _pipeline?.AfterAdd(item.Value);
             }
-
-            return result;
         }
     }
 
     internal sealed class RemoveOperation : CommitOperation
     {
-        internal string Key { get; }
-
-        internal InventoryMiddlewarePipeline Pipeline { get; }
-
-        internal RemoveOperation(
-            string key,
-            InventoryMiddlewarePipeline pipeline,
-            CancellationToken cancellationToken)
-            : base(cancellationToken)
+        private readonly string _key;
+        private readonly InventoryMiddlewarePipeline _pipeline;
+        internal RemoveOperation(string key, InventoryMiddlewarePipeline pipeline, CancellationToken ct,
+            ItemDatabaseWriteContext? context = null) : base(ct, context)
         {
-            Key = key;
-            Pipeline = pipeline;
+            _key = key;
+            _pipeline = pipeline;
         }
-
-        protected override ItemOperationResult Apply(ItemDatabaseEngine engine)
+        protected override void Describe(BinaryWriter writer) => Text(writer, _key);
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate)
         {
-            Pipeline?.BeforeRemove(Key);
-            ThrowIfCancellationRequested();
-            ItemOperationResult result = engine.ApplyRemove(Key);
-            if (result.Status == ItemOperationStatus.Succeeded)
-            {
-                InvokePostCommitSafely(() => Pipeline?.AfterRemove(Key));
-            }
-
-            return result;
+            _pipeline?.BeforeRemove(_key);
+            return candidate.ApplyRemove(_key);
+        }
+        internal override void AfterCommit(ItemDatabaseEngine engine, ItemOperationResult result)
+        {
+            if (result.Status == ItemOperationStatus.Succeeded) _pipeline?.AfterRemove(_key);
         }
     }
 
     internal sealed class SetTagOperation : CommitOperation
     {
-        internal string Key { get; }
-
-        internal Type TagDefinitionType { get; }
-
-        internal CapturedTagData CapturedData { get; }
-
-        internal InventoryMiddlewarePipeline Pipeline { get; }
-
-        internal SetTagOperation(
-            string key,
-            Type tagDefinitionType,
-            CapturedTagData capturedData,
-            InventoryMiddlewarePipeline pipeline,
-            CancellationToken cancellationToken)
-            : base(cancellationToken)
+        private readonly string _key;
+        private readonly Type _type;
+        private readonly CapturedTagData _input;
+        private readonly InventoryMiddlewarePipeline _pipeline;
+        private CapturedTagData _prepared;
+        internal SetTagOperation(string key, Type type, CapturedTagData data, InventoryMiddlewarePipeline pipeline,
+            CancellationToken ct, ItemDatabaseWriteContext? context = null) : base(ct, context)
         {
-            Key = key;
-            TagDefinitionType = tagDefinitionType;
-            CapturedData = capturedData;
-            Pipeline = pipeline;
+            _key = key;
+            _type = type;
+            _input = data;
+            _pipeline = pipeline;
         }
-
-        protected override ItemOperationResult Apply(ItemDatabaseEngine engine)
+        protected override void Describe(BinaryWriter writer)
         {
-            ITagData beforeData = ItemTagDataSerializer.Deserialize(
-                CapturedData.Json,
-                CapturedData.DataType
-            );
-            Pipeline?.BeforeSetTag(Key, TagDefinitionType, beforeData);
-            ThrowIfCancellationRequested();
-            CapturedTagData transformedData = ItemTagDataSerializer.Capture(beforeData);
-            if (transformedData.TagDefinitionType != TagDefinitionType)
-            {
-                return ItemOperationResult.Rejected(
-                    ItemDatabaseErrorCode.InvalidTagData,
-                    "Middleware changed the tag payload mapping.",
-                    engine.MutationVersion
-                );
-            }
-
-            ItemOperationResult result = engine.ApplySetTag(
-                Key,
-                TagDefinitionType,
-                transformedData
-            );
-            if (result.Status == ItemOperationStatus.Succeeded)
-            {
-                InvokePostCommitSafely(() => Pipeline?.AfterSetTag(
-                    Key,
-                    TagDefinitionType,
-                    ItemTagDataSerializer.Deserialize(
-                        transformedData.Json,
-                        transformedData.DataType
-                    )
-                ));
-            }
-
-            return result;
+            Text(writer, _key);
+            Text(writer, _type?.AssemblyQualifiedName);
+            Text(writer, _input.Json);
+        }
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate)
+        {
+            ITagData data = ItemTagDataSerializer.Deserialize(_input.Json, _input.DataType);
+            _pipeline?.BeforeSetTag(_key, _type, data);
+            _prepared = ItemTagDataSerializer.Capture(data);
+            return candidate.ApplySetTag(_key, _type, _prepared);
+        }
+        internal override void AfterCommit(ItemDatabaseEngine engine, ItemOperationResult result)
+        {
+            _pipeline?.AfterSetTag(_key, _type, ItemTagDataSerializer.Deserialize(_prepared.Json, _prepared.DataType));
         }
     }
 
     internal sealed class RemoveTagOperation : CommitOperation
     {
-        internal string Key { get; }
-
-        internal Type TagDefinitionType { get; }
-
-        internal RemoveTagOperation(
-            string key,
-            Type tagDefinitionType,
-            CancellationToken cancellationToken)
-            : base(cancellationToken)
-        {
-            Key = key;
-            TagDefinitionType = tagDefinitionType;
-        }
-
-        protected override ItemOperationResult Apply(ItemDatabaseEngine engine)
-        {
-            return engine.ApplyRemoveTag(Key, TagDefinitionType);
-        }
+        private readonly string _key;
+        private readonly Type _type;
+        internal RemoveTagOperation(string key, Type type, CancellationToken ct,
+            ItemDatabaseWriteContext? context = null) : base(ct, context) { _key = key; _type = type; }
+        protected override void Describe(BinaryWriter writer) { Text(writer, _key); Text(writer, _type?.AssemblyQualifiedName); }
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate) => candidate.ApplyRemoveTag(_key, _type);
     }
 
     internal sealed class RemoveQuantityOperation : CommitOperation
     {
-        internal string Key { get; }
+        private readonly string _key;
+        private readonly int _quantity;
+        internal RemoveQuantityOperation(string key, int quantity, CancellationToken ct,
+            ItemDatabaseWriteContext? context = null) : base(ct, context) { _key = key; _quantity = quantity; }
+        protected override void Describe(BinaryWriter writer) { Text(writer, _key); writer.Write(_quantity); }
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate) => candidate.ApplyRemoveQuantity(_key, _quantity);
+    }
 
-        internal int Quantity { get; }
+    internal sealed class ConsumeOperation : CommitOperation
+    {
+        private readonly string _itemId;
+        private readonly int _quantity;
+        internal ConsumeOperation(string itemId, int quantity, CancellationToken ct,
+            ItemDatabaseWriteContext? context = null) : base(ct, context) { _itemId = itemId; _quantity = quantity; }
+        protected override void Describe(BinaryWriter writer) { Text(writer, _itemId); writer.Write(_quantity); }
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate) => candidate.ApplyConsume(_itemId, _quantity);
+    }
 
-        internal RemoveQuantityOperation(
-            string key,
-            int quantity,
-            CancellationToken cancellationToken)
-            : base(cancellationToken)
+    internal sealed class ExchangeOperation : CommitOperation
+    {
+        private readonly InventoryExchangeRequest _request;
+        private readonly InventoryMiddlewarePipeline _pipeline;
+        internal ExchangeOperation(InventoryExchangeRequest request, InventoryMiddlewarePipeline pipeline,
+            CancellationToken ct, ItemDatabaseWriteContext? context = null) : base(ct, context)
         {
-            Key = key;
-            Quantity = quantity;
+            _request = request;
+            _pipeline = pipeline;
         }
-
-        protected override ItemOperationResult Apply(ItemDatabaseEngine engine)
+        protected override void Describe(BinaryWriter writer)
         {
-            return engine.ApplyRemoveQuantity(Key, Quantity);
+            writer.Write(_request != null);
+            if (_request == null) return;
+            writer.Write(_request.Costs.Count);
+            foreach (InventoryCost cost in _request.Costs) { Text(writer, cost.ItemId); writer.Write(cost.Quantity); }
+            writer.Write(_request.Rewards.Count);
+            foreach (AddItemRequest reward in _request.Rewards) AddDescription(writer, reward);
+        }
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate)
+        {
+            if (_request != null)
+            {
+                foreach (AddItemRequest reward in _request.Rewards)
+                {
+                    if (reward != null) _pipeline?.BeforeAdd(reward.CreateInventoryItem(reward.RequestedKey));
+                }
+            }
+            ItemOperationResult result = candidate.ApplyExchange(_request);
+            if (result.Succeeded)
+            {
+                foreach (ItemStackDelta delta in result.Deltas)
+                {
+                    if (delta.WasRemoved) _pipeline?.BeforeRemove(delta.Key);
+                }
+            }
+            return result;
+        }
+        internal override void AfterCommit(ItemDatabaseEngine engine, ItemOperationResult result)
+        {
+            foreach (ItemStackDelta delta in result.Deltas)
+            {
+                if (delta.WasRemoved) _pipeline?.AfterRemove(delta.Key);
+                if (delta.CurrentQuantity <= delta.PreviousQuantity) continue;
+                InventoryItem? item = engine.GetItem(delta.Key);
+                if (item.HasValue) _pipeline?.AfterAdd(item.Value);
+            }
         }
     }
 
     internal sealed class ExpireItemsOperation : CommitOperation
     {
-        internal DateTime NowUtc { get; }
-
-        internal ExpireItemsOperation(
-            DateTime nowUtc,
-            CancellationToken cancellationToken)
-            : base(cancellationToken)
-        {
-            NowUtc = nowUtc;
-        }
-
-        protected override ItemOperationResult Apply(ItemDatabaseEngine engine)
-        {
-            return engine.ApplyExpire(NowUtc);
-        }
+        private readonly DateTime _now;
+        internal override bool IsMaintenance => true;
+        internal ExpireItemsOperation(DateTime now, CancellationToken ct) : base(ct) { _now = now; }
+        protected override void Describe(BinaryWriter writer) => writer.Write(_now.Ticks);
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate) => candidate.ApplyExpire(_now);
     }
 
     internal sealed class BarrierOperation : CommitOperation
     {
-        internal BarrierOperation(CancellationToken cancellationToken)
-            : base(cancellationToken)
-        {
-        }
-
-        protected override ItemOperationResult Apply(ItemDatabaseEngine engine)
-        {
-            return ItemOperationResult.NoChange(engine.MutationVersion);
-        }
+        internal override bool IsBarrier => true;
+        internal BarrierOperation(CancellationToken ct) : base(ct) { }
+        protected override void Describe(BinaryWriter writer) { }
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate) => ItemOperationResult.NoChange(candidate.MutationVersion);
     }
 
-    /// <summary>
-    /// Ordered write queue. All mutations and middleware hooks execute in
-    /// enqueue order on one asynchronous processor.
-    /// </summary>
-    public class ItemDatabaseCommitQueue
+    /// <summary>Single bounded writer: prepare privately, persist, publish, then acknowledge.</summary>
+    public sealed class ItemDatabaseCommitQueue
     {
+        public event Action<Exception> PersistenceFailed;
+        public bool RequiresRecovery { get; private set; }
         private readonly ItemDatabaseEngine _engine;
-        private readonly ConcurrentQueue<ICommitOperation> _queue
-            = new ConcurrentQueue<ICommitOperation>();
-        private readonly SemaphoreSlim _signal
-            = new SemaphoreSlim(0);
-        private readonly CancellationTokenSource _cts
-            = new CancellationTokenSource();
+        private readonly ItemDatabaseSyncer _syncer;
+        private readonly ConcurrentQueue<CommitOperation> _queue = new ConcurrentQueue<CommitOperation>();
+        private readonly SemaphoreSlim _signal = new SemaphoreSlim(0);
+        private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
         private readonly object _enqueueLock = new object();
-
-        private Task _processorTask;
-        private Task<ItemOperationResult> _terminalBarrierTask;
-        private bool _started;
+        private Task _processor;
+        private Task<ItemOperationResult> _terminalBarrier;
         private bool _accepting = true;
+        private int _pending;
 
-        internal ItemDatabaseCommitQueue(ItemDatabaseEngine engine)
+        internal ItemDatabaseCommitQueue(ItemDatabaseEngine engine, ItemDatabaseSyncer syncer)
         {
-            _engine = engine;
+            _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+            _syncer = syncer ?? throw new ArgumentNullException(nameof(syncer));
         }
 
-        internal void Start()
-        {
-            if (_started) return;
-            _started = true;
-            _processorTask = ProcessLoopAsync(_cts.Token);
-        }
+        internal void Start() { _processor ??= ProcessAsync(); }
 
-        internal void Stop()
-        {
-            _ = StopAsync();
-        }
-
-        internal Task<ItemOperationResult> EnqueueAsync(ICommitOperation operation)
+        internal Task<ItemOperationResult> EnqueueAsync(CommitOperation operation)
         {
             if (operation == null) throw new ArgumentNullException(nameof(operation));
-
             lock (_enqueueLock)
             {
-                if (!_accepting)
+                if (!_accepting || RequiresRecovery)
                 {
                     return Task.FromResult(ItemOperationResult.Rejected(
-                        ItemDatabaseErrorCode.ModuleUnavailable,
-                        "Item Database is stopping and no longer accepts commands."
+                        RequiresRecovery ? ItemDatabaseErrorCode.RecoveryRequired : ItemDatabaseErrorCode.ModuleUnavailable,
+                        RequiresRecovery ? "Reload inventory before issuing more mutations." : "Inventory is stopping."
                     ));
                 }
-
-                EnsureStarted();
+                if (!operation.IsBarrier && _pending >= ItemDatabaseLimits.MaxPendingCommands)
+                {
+                    return Task.FromResult(ItemOperationResult.Rejected(ItemDatabaseErrorCode.CapacityExceeded, "Inventory command queue is full."));
+                }
+                Start();
+                Interlocked.Increment(ref _pending);
                 _queue.Enqueue(operation);
                 _signal.Release();
                 return operation.CompletionTask;
             }
         }
 
-        internal Task<ItemOperationResult> DrainAsync(
-            CancellationToken cancellationToken = default)
-        {
-            return EnqueueAsync(new BarrierOperation(cancellationToken));
-        }
-
-        internal void StopAccepting()
-        {
-            lock (_enqueueLock)
-            {
-                _accepting = false;
-            }
-        }
+        internal Task<ItemOperationResult> DrainAsync(CancellationToken ct = default) => EnqueueAsync(new BarrierOperation(ct));
 
         internal Task<ItemOperationResult> SealAndDrainAsync()
         {
             lock (_enqueueLock)
             {
-                if (_terminalBarrierTask != null) return _terminalBarrierTask;
-
+                if (_terminalBarrier != null) return _terminalBarrier;
                 _accepting = false;
-                if (!_started)
-                {
-                    _terminalBarrierTask = Task.FromResult(
-                        ItemOperationResult.NoChange(_engine.MutationVersion)
-                    );
-                    return _terminalBarrierTask;
-                }
-
+                Start();
                 var barrier = new BarrierOperation(CancellationToken.None);
+                _terminalBarrier = barrier.CompletionTask;
+                Interlocked.Increment(ref _pending);
                 _queue.Enqueue(barrier);
                 _signal.Release();
-                _terminalBarrierTask = barrier.CompletionTask;
-                return _terminalBarrierTask;
+                return _terminalBarrier;
             }
         }
 
         internal async Task StopAsync()
         {
-            ItemOperationResult barrier = await SealAndDrainAsync();
-            barrier.ThrowIfRejected();
-            if (!_started) return;
-
-            _cts.Cancel();
+            await SealAndDrainAsync();
+            _lifetime.Cancel();
             _signal.Release();
-            if (_processorTask != null) await _processorTask;
+            if (_processor != null) await _processor;
         }
 
-        private async Task ProcessLoopAsync(
-            CancellationToken ct)
+        private async Task ProcessAsync()
         {
             while (true)
             {
-                try
+                await _signal.WaitAsync();
+                while (_queue.TryDequeue(out CommitOperation operation))
                 {
-                    await _signal.WaitAsync(ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    if (_queue.IsEmpty) break;
-                }
-
-                while (_queue.TryDequeue(out ICommitOperation operation))
-                {
-                    try
+                    ItemOperationResult result;
+                    try { result = await ExecuteAsync(operation); }
+                    catch (OperationCanceledException) { result = ItemOperationResult.Cancelled(); }
+                    catch (ItemDatabaseException exception)
                     {
-                        operation.Execute(_engine);
+                        result = ItemOperationResult.Rejected(exception.ErrorCode, exception.Message, _engine.MutationVersion);
                     }
-                    catch (Exception exception)
-                    {
-                        operation.Fail(exception);
-                        QuickLog.Error<ItemDatabaseCommitQueue>(
-                            "Commit operation failed: {0}",
-                            exception
-                        );
-                    }
+                    catch (Exception exception) { result = ItemOperationResult.Failed(exception); }
+                    Interlocked.Decrement(ref _pending);
+                    operation.Complete(result);
                 }
-
-                if (ct.IsCancellationRequested && _queue.IsEmpty) break;
+                if (_lifetime.IsCancellationRequested) return;
             }
         }
 
-        private void EnsureStarted()
+        private async Task<ItemOperationResult> ExecuteAsync(CommitOperation operation)
         {
-            if (!_started)
+            if (RequiresRecovery)
             {
-                Start();
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.RecoveryRequired, "Reload is required.");
             }
+            operation.CancellationToken.ThrowIfCancellationRequested();
+            if (operation.IsBarrier) return ItemOperationResult.NoChange(_engine.MutationVersion);
+
+            ItemDatabaseWriteContext context = operation.Context ?? _syncer.CreateContext(operation.OperationId);
+            if (!context.IsValid || context.StoreId != _syncer.StoreId)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidOperationContext, "Invalid inventory store/operation context.");
+            }
+            string fingerprint = operation.Fingerprint(context);
+            ItemDatabaseCommitReceipt previous = _syncer.FindReceipt(context.OperationId);
+            if (previous != null)
+            {
+                return previous.fingerprint == fingerprint
+                    ? previous.Restore(_syncer.StoreId)
+                    : ItemOperationResult.Rejected(ItemDatabaseErrorCode.OperationIdConflict, "Operation ID was already used with different inputs.");
+            }
+            if (context.ExpectedRevision != _engine.MutationVersion)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.RevisionConflict, "Inventory revision changed; reconcile before issuing a new request.", _engine.MutationVersion);
+            }
+
+            ItemDatabaseEngine candidate = _engine.CreateWorkingCopy();
+            ItemOperationResult prepared = operation.Prepare(candidate);
+            if (!prepared.Succeeded) return prepared;
+            if (operation.IsMaintenance && prepared.Status == ItemOperationStatus.NoChange) return prepared;
+            int createdStacks = 0;
+            foreach (ItemStackDelta delta in prepared.Deltas) { if (delta.WasCreated) createdStacks++; }
+            if (createdStacks > ItemDatabaseLimits.MaxNewStacksPerCommand)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.CapacityExceeded, "Command creates too many stacks.");
+            }
+            long revision = checked(context.ExpectedRevision + 1);
+            candidate.SetPreparedRevision(revision);
+            ItemOperationResult durable = prepared.AsDurable(revision, context);
+            ItemDatabaseCommitReceipt receipt = ItemDatabaseCommitReceipt.Create(fingerprint, durable);
+            operation.CancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await _syncer.PersistAsync(candidate.CaptureSnapshot().State, receipt);
+                _engine.Publish(candidate, context.ExpectedRevision);
+            }
+            catch (Exception exception)
+            {
+                RequiresRecovery = true;
+                try { PersistenceFailed?.Invoke(exception); }
+                catch (Exception observer) { QuickLog.Error<ItemDatabaseCommitQueue>("Persistence observer failed: {0}", observer); }
+                return ItemOperationResult.Indeterminate(context, exception);
+            }
+            try { operation.AfterCommit(_engine, durable); }
+            catch (Exception exception) { QuickLog.Error<ItemDatabaseCommitQueue>("Post-commit observer failed: {0}", exception); }
+            return durable;
         }
     }
 }

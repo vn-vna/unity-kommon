@@ -1,0 +1,8 @@
+{
+    "name": "Com.Scheherazade.ItemDatabase.EditorTests",
+    "references": ["Com.Scheherazade.ItemDatabase", "Com.Scheherazade.Common"],
+    "includePlatforms": ["Editor"],
+    "optionalUnityReferences": ["TestAssemblies"],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_ITEM_DATABASE"],
+    "autoReferenced": false
+}

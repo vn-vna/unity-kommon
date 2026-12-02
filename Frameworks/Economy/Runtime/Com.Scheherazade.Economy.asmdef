@@ -1,0 +1,17 @@
+{
+    "name": "Com.Scheherazade.Economy",
+    "rootNamespace": "",
+    "references": [
+        "Com.Scheherazade.Common",
+        "Com.Scheherazade.ItemDatabase"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_ECONOMY", "!SCHEHERAZADE_DISABLE_ITEM_DATABASE"],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
