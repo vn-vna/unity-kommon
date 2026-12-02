@@ -317,9 +317,7 @@ namespace Com.Scheherazade.Common.Sound
             _sfxProvider = CreateDefaultProvider();
             _bgmProvider = _sfxProvider;
             _sfxProvider.Initialize();
-            _sfxVolume = DefaultVolume;
-            _bgmVolume = DefaultVolume;
-            _muted = false;
+            LoadVolumes();
         }
 
         private void StopCurrentBgm()

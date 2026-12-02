@@ -104,7 +104,9 @@ namespace Com.Scheherazade.Common.Sound
             if (group != null && group.audioMixer != null && !string.IsNullOrEmpty(param))
             {
                 float db = ToDecibels(Mathf.Clamp01(volume));
-                group.audioMixer.SetFloat(param, db);
+                // Source gains below are authoritative; applying the same
+                // multiplier in the mixer as well would square the setting.
+                group.audioMixer.SetFloat(param, 0f);
             }
 #endif
             // Source gain also works without an optional mixer (the default setup).

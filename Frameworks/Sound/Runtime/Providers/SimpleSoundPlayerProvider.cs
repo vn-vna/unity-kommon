@@ -24,6 +24,9 @@ namespace Com.Scheherazade.Common.Sound
             new Dictionary<int, AudioSource>();
         private GameObject _host;
         private int _nextId = 1;
+        private readonly Dictionary<int, SoundBusType> _buses = new Dictionary<int, SoundBusType>();
+        private readonly Dictionary<int, float> _baseGains = new Dictionary<int, float>();
+        private float _sfxGain = 1f, _bgmGain = 1f;
 
         #endregion
 
@@ -52,7 +55,8 @@ namespace Com.Scheherazade.Common.Sound
 
             AudioSource source = _host.AddComponent<AudioSource>();
             source.clip = def.Clip;
-            source.volume = Mathf.Clamp01(def.Volume * volumeScale);
+            float baseGain = def.Volume * volumeScale;
+            source.volume = Mathf.Clamp01(baseGain * (def.Bus == SoundBusType.Sfx ? _sfxGain : _bgmGain));
             source.pitch = def.Pitch;
             source.loop = def.Loop;
 #if !PLA_CREATIVE_BUILD || !UNITY_LUNA
@@ -65,6 +69,8 @@ namespace Com.Scheherazade.Common.Sound
             int id = _nextId;
             _nextId++;
             _sources[id] = source;
+            _buses[id] = def.Bus;
+            _baseGains[id] = baseGain;
 
             if (!def.Loop)
             {
@@ -83,6 +89,8 @@ namespace Com.Scheherazade.Common.Sound
             }
 
             _sources.Remove(handle.Id);
+            _buses.Remove(handle.Id);
+            _baseGains.Remove(handle.Id);
             if (source != null)
             {
                 Destroy(source);
@@ -117,11 +125,27 @@ namespace Com.Scheherazade.Common.Sound
                 }
             }
             _sources.Clear();
+            _buses.Clear();
+            _baseGains.Clear();
         }
 
         public void SetBusVolume(SoundBusType bus, float volume)
         {
-            // No pooled lifetime to tune; volume is applied per-source at Play.
+            volume = float.IsNaN(volume) || float.IsInfinity(volume) ? 1f : Mathf.Clamp01(volume);
+            if (bus == SoundBusType.Sfx) _sfxGain = volume; else _bgmGain = volume;
+            var expired = new List<int>();
+            foreach (var pair in _sources)
+            {
+                if (pair.Value == null) { expired.Add(pair.Key); continue; }
+                if (_buses[pair.Key] == bus)
+                    pair.Value.volume = Mathf.Clamp01(_baseGains[pair.Key] * volume);
+            }
+            foreach (int id in expired)
+            {
+                _sources.Remove(id);
+                _buses.Remove(id);
+                _baseGains.Remove(id);
+            }
         }
 
         #endregion
