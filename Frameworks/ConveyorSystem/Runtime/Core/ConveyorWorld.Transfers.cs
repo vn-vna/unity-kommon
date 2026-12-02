@@ -88,7 +88,10 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
                 ResolveBlock(index, ConveyorBlockReason.Unsupported);
                 return;
             }
-            ConveyorAdmissionStatus status = destination.Backend.TryReserve(admission, out ConveyorBackendReservation reservation);
+            ConveyorBackendReservation reservation;
+            ConveyorAdmissionStatus status = source == destination && destination.Backend is IConveyorSelfTransferReservation relocation
+                ? relocation.TryReserveSelfTransfer(request.Handle, admission, out reservation)
+                : destination.Backend.TryReserve(admission, out reservation);
             bool vaporize = false;
             if (status == ConveyorAdmissionStatus.Full)
             {
@@ -153,6 +156,8 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
                 source.Backend.Remove(request.Handle);
                 outcome.Destination.Backend.CommitAdmission(outcome.Reservation, request.Handle);
                 _records[request.Handle.Slot].Runtime = outcome.Destination;
+                source.OwnedCount--;
+                outcome.Destination.OwnedCount++;
                 TransferCount++;
                 EmitReserved(new ConveyorResult(ConveyorResultKind.Transferred, request.Handle,
                     _records[request.Handle.Slot].Payload, source.Id, outcome.Destination.Id, request.DestinationChannel));

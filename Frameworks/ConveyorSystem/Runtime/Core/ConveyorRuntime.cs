@@ -21,6 +21,13 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         internal readonly ConveyorBlockReason[] Blocks;
         internal readonly bool[] ReportedHolds;
         internal readonly long[] BlockedSince;
+        /// <summary>Payloads the world records as owned by this runtime (maintained at admission, transfer and removal).</summary>
+        internal int OwnedCount;
+        #endregion
+
+        #region Constants
+        /// <summary>Items verified against world records per publication when the backend publishes frames itself.</summary>
+        internal const int FrameVerificationWindow = 256;
         #endregion
 
         #region Private Fields
@@ -28,6 +35,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         private readonly ConveyorTransportState[] _scratch;
         private readonly List<IConveyorModule> _modules = new List<IConveyorModule>();
         private readonly ConveyorModuleContext _moduleContext;
+        private int _verificationCursor;
         #endregion
 
         #region Construction
@@ -111,15 +119,45 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
 
         internal void Publish()
         {
+            if (Backend is IConveyorFramePublisher publisher)
+            {
+                PublishFrame(publisher);
+                return;
+            }
             int count = Backend.CopyStates(_scratch);
             if ((uint)count > (uint)_scratch.Length) throw new InvalidOperationException("Backend returned an invalid state count.");
+            ConveyorWorld world = World;
+            ConveyorFrameItem[] items = _frame.Items;
             for (int index = 0; index < count; index++)
             {
-                ConveyorTransportState state = _scratch[index];
-                if (!World.TryGetPayload(state.Handle, out ConveyorPayloadDescriptor payload, out ConveyorRuntime owner) || owner != this)
+                ref readonly ConveyorTransportState state = ref _scratch[index];
+                if (!world.TryGetOwnedPayload(state.Handle, this, out ConveyorPayloadDescriptor payload))
                     throw new InvalidOperationException("Backend publication violated world ownership.");
-                _frame.Items[index] = new ConveyorFrameItem(state, payload);
+                items[index] = new ConveyorFrameItem(state, payload);
             }
+            _frame.Count = count;
+            _frame.Version++;
+        }
+
+        private void PublishFrame(IConveyorFramePublisher publisher)
+        {
+            ConveyorFrameItem[] items = _frame.Items;
+            int count = publisher.CopyFrame(items);
+            if ((uint)count > (uint)items.Length) throw new InvalidOperationException("Backend returned an invalid state count.");
+            // Exact count every time, plus a bounded rotating check of handle, owner and payload against world records.
+            if (count != OwnedCount) throw new InvalidOperationException("Backend publication violated world ownership.");
+            ConveyorWorld world = World;
+            int window = Math.Min(count, FrameVerificationWindow);
+            int index = _verificationCursor < count ? _verificationCursor : 0;
+            for (int verified = 0; verified < window; verified++)
+            {
+                ref readonly ConveyorFrameItem item = ref items[index];
+                if (!world.TryGetOwnedPayload(item.Handle, this, out ConveyorPayloadDescriptor payload)
+                    || payload.ConsumerKey != item.Payload.ConsumerKey || payload.ProfileId != item.Payload.ProfileId)
+                    throw new InvalidOperationException("Backend publication violated world ownership.");
+                if (++index == count) index = 0;
+            }
+            _verificationCursor = index;
             _frame.Count = count;
             _frame.Version++;
         }

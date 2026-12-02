@@ -215,6 +215,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
                 _records[slot].Payload = ingress.Payload;
                 _ingress[slot] = default;
                 _pendingIngress--;
+                ingress.Runtime.OwnedCount++;
                 Count++;
                 AcceptedCount++;
                 EmitReserved(new ConveyorResult(ConveyorResultKind.Inserted, handle, ingress.Payload, ingress.Runtime.Id));
@@ -270,6 +271,18 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             return true;
         }
 
+        /// <summary>
+        /// Publication fast path: the payload of a live handle owned by <paramref name="owner"/>, read in place.
+        /// Same acceptance as <see cref="TryGetPayload"/> plus the ownership comparison.
+        /// </summary>
+        internal bool TryGetOwnedPayload(in ConveyorPayloadHandle handle, ConveyorRuntime owner, out ConveyorPayloadDescriptor payload)
+        {
+            if (IsDisposed || handle.WorldId != Id || (uint)handle.Slot >= (uint)_records.Length) { payload = default; return false; }
+            ref Record record = ref _records[handle.Slot];
+            payload = record.Payload;
+            return record.Active && record.Generation == handle.Generation && ReferenceEquals(record.Runtime, owner);
+        }
+
         public bool TryGetState(ConveyorPayloadHandle handle, out ConveyorTransportState state)
         {
             if (_awaitingCompletion) throw new InvalidOperationException("Complete the world step before reading transport state.");
@@ -317,6 +330,36 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             _busy = true;
             try { lanes.SetSpeed(speed); }
             finally { _busy = false; }
+        }
+
+        /// <summary>Returns false when this conveyor's backend cannot equalize spacing; the setting is then unchanged.</summary>
+        public bool TrySetSpacingEqualization(ConveyorRuntime runtime, double speed, double maximumSpacing = double.PositiveInfinity)
+        {
+            RequireMutable(); RequireNoAdmissions(); RequireOwned(runtime);
+            if (!double.IsFinite(speed) || speed < 0) throw new ArgumentOutOfRangeException(nameof(speed));
+            if (double.IsNaN(maximumSpacing) || maximumSpacing <= 0) throw new ArgumentOutOfRangeException(nameof(maximumSpacing));
+            if (runtime.Backend is not IConveyorSpacingEqualization spacing || !spacing.SupportsSpacingEqualization) return false;
+            _busy = true;
+            try { spacing.SetSpacingEqualization(speed, maximumSpacing); }
+            finally { _busy = false; }
+            return true;
+        }
+
+        /// <summary>Current equalization speed of <paramref name="runtime"/>; 0 when off or unsupported.</summary>
+        public double GetSpacingEqualizationSpeed(ConveyorRuntime runtime)
+        {
+            RequireOwned(runtime);
+            return runtime.Backend is IConveyorSpacingEqualization spacing && spacing.SupportsSpacingEqualization
+                ? spacing.SpacingEqualizationSpeed : 0;
+        }
+
+        /// <summary>Presentation read of a live item's accumulated spacing drift (path units); false when it has none.</summary>
+        public bool TryGetSpacingDrift(ConveyorPayloadHandle handle, out double drift)
+        {
+            drift = 0;
+            if (_awaitingCompletion || !Contains(handle)) return false;
+            return _records[handle.Slot].Runtime.Backend is IConveyorSpacingEqualization spacing
+                && spacing.TryGetSpacingDrift(handle, out drift);
         }
 
         public bool TryEnqueue(Action<ConveyorWorld> command)
@@ -525,6 +568,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             var handle = new ConveyorPayloadHandle(Id, slot, record.Generation);
             record.Runtime.Backend.Remove(handle);
             EmitReserved(new ConveyorResult(ConveyorResultKind.Removed, handle, record.Payload, record.Runtime.Id, removalReason: reason));
+            record.Runtime.OwnedCount--;
             Count--;
             if (reason == ConveyorRemovalReason.Delivered) DeliveredCount++;
             else if (reason == ConveyorRemovalReason.Vaporized) VaporizedCount++;

@@ -54,6 +54,18 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         bool TryGetWaiting(int gateId, out ConveyorPayloadHandle handle);
     }
 
+    /// <summary>
+    /// Optional bulk publication: a backend that records each owned payload descriptor at admission fills complete frame
+    /// items itself (ascending, dense), in place of <see cref="IConveyorTransportBackend.CopyStates"/> plus a per-item
+    /// world lookup. The runtime still requires exactly the world's owned count and verifies a rotating window of items
+    /// (handle, owner, payload) against world records on every publication, so a persistent divergence is reported
+    /// within count / window publications.
+    /// </summary>
+    public interface IConveyorFramePublisher
+    {
+        int CopyFrame(ConveyorFrameItem[] destination);
+    }
+
     public interface IConveyorLaneControl
     {
         void SetLaneHeld(int channel, bool held);
@@ -61,8 +73,37 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         void SetSpeed(double speed);
     }
 
+    /// <summary>
+    /// Optional in-lane spacing equalization: during each step, packed cargo falls behind along its own lane until
+    /// consecutive items are evenly spaced, never wider than a maximum spacing. Order within a lane, lane membership,
+    /// handles and ownership never change; drift is continuous and bounded by the configured speed. Backends that
+    /// cannot honour it report it unsupported.
+    /// </summary>
+    public interface IConveyorSpacingEqualization
+    {
+        bool SupportsSpacingEqualization { get; }
+        /// <summary>Maximum drift along the lane, in path units per second, relative to the moving lane. 0 disables.</summary>
+        double SpacingEqualizationSpeed { get; }
+        /// <summary>Widest spacing (path units) spreading may create between consecutive items in a lane.</summary>
+        double SpacingEqualizationMaximum { get; }
+        void SetSpacingEqualization(double speed, double maximumSpacing);
+        /// <summary>Signed drift accumulated relative to the lane since admission (path units). Presentation only.</summary>
+        bool TryGetSpacingDrift(ConveyorPayloadHandle handle, out double drift);
+    }
+
     public interface IConveyorSelfTransferValidation
     {
         bool IsDestinationSupported(ConveyorPayloadHandle source, in ConveyorAdmissionRequest destination);
+    }
+
+    /// <summary>
+    /// Optional capacity-neutral relocation of an already-owned full handle. Destination space is reserved
+    /// while the source remains active; commit requires that same handle to have been removed first.
+    /// Cancellation must release both the spatial reservation and its exclusive source claim.
+    /// </summary>
+    public interface IConveyorSelfTransferReservation
+    {
+        ConveyorAdmissionStatus TryReserveSelfTransfer(ConveyorPayloadHandle source,
+            in ConveyorAdmissionRequest destination, out ConveyorBackendReservation reservation);
     }
 }

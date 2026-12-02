@@ -20,8 +20,8 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             {
                 Vector3 a = path.GetPoint(index);
                 Vector3 b = path.GetPoint((index + 1) % path.PointCount);
-                Vector3 rightA = RightAt(path, index) * (width * 0.5f);
-                Vector3 rightB = RightAt(path, (index + 1) % path.PointCount) * (width * 0.5f);
+                Vector3 rightA = ConveyorGeometryJoin.GetLateralMiter(path, index) * (width * 0.5f);
+                Vector3 rightB = ConveyorGeometryJoin.GetLateralMiter(path, (index + 1) % path.PointCount) * (width * 0.5f);
                 Vector3 down = -path.Up * depth;
                 Vector3 al = a - rightA, ar = a + rightA, bl = b - rightB, br = b + rightB;
                 float start = (float)distance;
@@ -43,16 +43,6 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
                 return mesh;
             }
             catch { ConveyorObjectLifetime.DestroyOwned(mesh); throw; }
-        }
-
-        private static Vector3 RightAt(ConveyorPath path, int index)
-        {
-            Vector3 point = path.GetPoint(index);
-            Vector3 incoming = (point - path.GetPoint((index + path.PointCount - 1) % path.PointCount)).normalized;
-            Vector3 outgoing = (path.GetPoint((index + 1) % path.PointCount) - point).normalized;
-            Vector3 tangent = incoming + outgoing;
-            if (tangent.sqrMagnitude < 0.0001f) throw new ArgumentException("Belt geometry cannot make a reversing cusp.");
-            return Vector3.Cross(path.Up, tangent.normalized).normalized;
         }
 
         private static void AddQuad(List<Vector3> vertices, List<int> triangles, List<Vector2> uv,

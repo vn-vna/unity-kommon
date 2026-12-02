@@ -33,6 +33,14 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             Array.Copy(_owner.Items, 0, destination, offset, _owner.Count);
         }
 
+        /// <summary>Validated backing store for same-assembly bulk readers; valid until the next publication.</summary>
+        internal ConveyorFrameItem[] GetItems(out int count)
+        {
+            Validate();
+            count = _owner.Count;
+            return _owner.Items;
+        }
+
         private void Validate()
         {
             if (_owner == null || _owner.Disposed || _owner.Version != _version)

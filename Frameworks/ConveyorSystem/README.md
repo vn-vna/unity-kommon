@@ -49,35 +49,27 @@ Open **Tools → Scheherazade → Conveyor System → Conveyor Editor**, or use 
 
 Window-owned editors and previews are released on target changes, Undo/Redo, play-mode transitions and window close. A prefab asset cannot be used as a live scene target.
 
-### Workspace test scene
+### Workspace integration
 
-The game-side demo is **`Assets/__Project/Labs/Conveyor/ConveyorTest/Scenes/ConveyorTest.unity`**. Open it and enter Play Mode. It has three two-lane pairs: circulating transfers, a full Blocking destination lane, and a full Vaporizing destination. The on-screen controls pause/step, replenish sources, free Blocking lane 0 and reset cargo. The scene includes a camera, main light, persistent edit-mode belt previews and GPU-instanced payloads. Preview geometry hides in Play Mode so it is not rendered twice.
+The standalone Conveyor Test, Sand Swarm and Reference Style experiments, their scene builders and demo-only assets have been removed from this workspace. The reusable authoring tools, Live test window and automated framework tests remain available. The retained combined milestone is `Assets/__Project/Scenes/SandConveyor/Garden/SandConveyor.unity`; the current game entry is `Assets/__Project/Scenes/Gameplay/Gameplay.unity`.
 
-**Create Conveyor Test Scene** in the same Tools menu creates a fresh, uniquely named scene/asset folder under `Assets/__Project/Labs/Conveyor/`; it refuses to replace unsaved open scenes and does not change build settings. This builder and its consumer/HUD live in `Assets/__Project/Labs/Conveyor/Scripts/`, outside the reusable plugin. The demo's destination-fill helper intentionally assumes its supplied 0.5-unit logical transport spacing; after changing that setting, adapt the helper or use the Live test insertion controls instead.
-
-### Dense sand swarm
-
-**`Assets/__Project/Labs/Conveyor/ConveyorSwarm/Scenes/ConveyorSwarm.unity`** demonstrates **250 cells × 16 lanes = 4,000 individually tracked grains**. Create another independent copy with **Tools → Scheherazade → Conveyor System → Create Sand Swarm Scene**. This is a standalone conveyor demo, not a connected falling-sand simulator or a complete reference-game reconstruction.
+### Indexed admission and palette rendering
 
 - `LogicalLaneTransportConfiguration.indexedAdmission` is opt-in. Plain factories append `indexedAdmission: true`; the asset's `Configure` method appends `useIndexedAdmission: true`. Existing calls/defaults retain continuous admission and multi-slot support.
 - Indexed admission snaps the requested distance to the nearest moving logical cell using that lane's current phase. Occupancy covers reservations and committed grains; reserve/cancel/remove use direct cell lookup rather than scanning all payload records. Only one-slot profiles are supported; other footprints reject as Unsupported. Maximum allocation is 1,048,576 indexed cells per conveyor.
 - Indexed mode bakes evenly spaced path poses once (at least 64 samples, otherwise one per slot). Published poses interpolate those cached samples, including across the seam. This is a sampled-path approximation, not an exact evaluation of the authoring curve. Logical identity, gates, lane holds and transfer accounting remain world/backend responsibilities.
 - `PalettePayloadViewConfiguration` maps profile IDs to per-instance colors using one shared grain mesh and one runtime material copy. It reuses 511-element matrix/color arrays and a property block. Use an instancing shader with per-instance `_BaseColor` support, such as the included shader; merely having a scalar color property is insufficient. Seeded pose/scale variation is visual-only and stable across transfers, never new simulation state.
-- The game-side `ConveyorSwarmSandbox` holds a bounded **8,192-descriptor producer queue** and attempts at most **16 admissions per fixed tick** through a cached world command. Full admissions leave the head queued; no grain is silently discarded. `QueueGrains` returns how many requests fit. Pending descriptors are not yet world-owned cargo. No per-grain GameObject, Rigidbody, material or coroutine is created.
-- The sample speed moves about one cell per fixed tick, so its initial queue fills a 4,000-cell belt over roughly one lap. The HUD can pause the clock or inlet, single-step, queue another 1,000 grains, clear lane 0 and reset. At full occupancy, new requests wait until space is available; the standalone scene has no target collector draining them.
 - Admission's **cell lookup** is O(1), not the entire frame. Profile resolution, completed-frame scans, gate work, CPU matrices/rotation and GPU rendering remain real costs. Zero-allocation core tests exclude rendering and HUD strings. Device performance requires a separate profile.
 
-### Reference-style belt presentation
-
-Open **`Assets/__Project/Labs/Conveyor/ConveyorReferenceStyle/Scenes/ConveyorReferenceStyle.unity`**, or create a fresh variant with **Tools → Scheherazade → Conveyor System → Create Reference Style Scene**.
-
-This visual sample uses a flattened capsule, recessed dark deck, rounded white inner/outer rims, lavender surroundings and a soft procedural contact-shadow card. Its orange/yellow/lime/white/dark grains use scattered occupancy and stable size, tilt, height and positional variation rather than uniform colored rows. The live **70%** label starts from **2,800 actual grains / 4,000 cells**, not a hardcoded percentage. **Lab controls** exposes pause/run and reset-to-70%; the standard editor window remains available for detailed editing.
-
-The **V-shaped upstream feed is deliberately excluded**: it belongs to another project system. This sample neither creates a decorative inlet stream nor connects SandEngine or target collectors. Existing lab/swarm scenes and build settings are left unchanged.
+### Rimmed belt geometry
 
 `RimmedConveyorGeometryProvider` is a reusable geometry-provider choice, independent of transport. It combines deck and two rounded rims into one owned mesh with three material slots. `ConveyorRimMeshBuilder` supports flat/up-oriented closed paths without reversing cusps; choose path curvature and belt width that keep the inner rim from folding over itself.
 
-Palette views append optional size/height variation settings. Defaults preserve previous rendering; larger variation is presentation-only and does not change occupancy, cargo identity, or collision behavior. Keep grain size/jitter compatible with lane pitch and rim clearance. The sample's scattered-fill seeding, percentage overlay, backdrop and soft-shadow shader stay game-side under `Assets/__Project/Labs/Conveyor/Scripts/`.
+Generated deck and rim builders share `ConveyorGeometryJoin`: signed lateral offsets intersect the adjacent segment offset lines rather than normalizing away the corner's width compensation. This preserves the configured deck width and the complete rim radius, for either winding and any up direction. Height/depth remain along the path's up direction; world-to-local conversion happens after the world-space join calculation. Builder APIs, per-edge vertex/index order and ownership are unchanged; transport providers do not depend on mesh generation.
+
+Near-reversing lateral joins reject with their path-point index instead of silently reducing width or emitting an unbounded spike. The existing `0.0001` squared-direction tolerance bounds the unit-offset miter scale to 200; this is a numerical safety limit, not a self-overlap guarantee. Round the authored path explicitly or provide custom geometry for unsupported joins. No automatic bevel, resampling, level/path mutation or transport-capacity change is performed.
+
+Palette views append optional size/height variation settings. Defaults preserve previous rendering; larger variation is presentation-only and does not change occupancy, cargo identity, or collision behavior. Keep grain size/jitter compatible with lane pitch and rim clearance.
 
 ### Teleport configuration
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using UnityEngine;
 
 namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
 {
@@ -55,7 +56,8 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
     /// Slot-sized circular interval footprints with shared per-lane phase. Admission scans live records;
     /// logical advancement is per lane, while gate detection and publication still scan payload records.
     /// </summary>
-    public sealed class LogicalLaneBackend : IConveyorTransportBackend, IConveyorGateBackend, IConveyorLaneControl, IConveyorSelfTransferValidation
+    public sealed class LogicalLaneBackend : IConveyorTransportBackend, IConveyorGateBackend, IConveyorLaneControl,
+        IConveyorSelfTransferValidation, IConveyorSelfTransferReservation, IConveyorSpacingEqualization
     {
         #region Constants
         private const double Epsilon = 0.000001;
@@ -71,6 +73,10 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         public int SlotsPerLane { get; }
         public double SlotSpacing { get; }
         public bool UsesIndexedAdmission => _indexed != null;
+        /// <summary>Only the indexed lattice equalizes: portal (continuous) lanes keep exact authored route positions.</summary>
+        public bool SupportsSpacingEqualization => _indexed != null;
+        public double SpacingEqualizationSpeed { get; private set; }
+        public double SpacingEqualizationMaximum { get; private set; } = double.PositiveInfinity;
         #endregion
 
         #region Private Fields
@@ -86,10 +92,15 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         private readonly int[] _arrivalGates;
         private readonly List<Gate> _gates = new List<Gate>();
         private readonly IndexedLaneOccupancy _indexed;
+        /// <summary>Indexed mode: committed record slot per lattice cell, -1 when empty. Reservations are not owners.</summary>
+        private readonly int[] _cellOwners;
+        private readonly int[] _laneOwners;
+        private double _stepSeconds;
         private int _freeReservationCount;
         private int _pendingReservations;
         private uint _serial;
         private double _speed;
+        private long _poseStamp = 1;
         private bool _prepared;
         private bool _suspended;
         private bool _disposed;
@@ -105,7 +116,13 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             if (slots < 1 || slots > int.MaxValue) throw new ArgumentException("Slot spacing is incompatible with path length.");
             SlotsPerLane = (int)slots;
             SlotSpacing = context.Path.Length / SlotsPerLane;
-            if (indexedAdmission) _indexed = new IndexedLaneOccupancy(context, SlotsPerLane, SlotSpacing);
+            if (indexedAdmission)
+            {
+                _indexed = new IndexedLaneOccupancy(context, SlotsPerLane, SlotSpacing);
+                _cellOwners = new int[SlotsPerLane * context.Channels];
+                Array.Fill(_cellOwners, -1);
+                _laneOwners = new int[SlotsPerLane];
+            }
             _records = new Record[context.PayloadCapacity];
             _reservations = new Reservation[context.PayloadCapacity];
             _freeReservations = new int[context.PayloadCapacity];
@@ -121,6 +138,20 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
 
         #region Public Methods
         public ConveyorAdmissionStatus TryReserve(in ConveyorAdmissionRequest request, out ConveyorBackendReservation reservation)
+            => TryReserveCore(request, default, out reservation);
+
+        public ConveyorAdmissionStatus TryReserveSelfTransfer(ConveyorPayloadHandle source,
+            in ConveyorAdmissionRequest destination, out ConveyorBackendReservation reservation)
+        {
+            RequireMutable();
+            reservation = default;
+            if (!IsDestinationSupported(source, destination)) return ConveyorAdmissionStatus.Unsupported;
+            if (_records[source.Slot].TransferReservation != 0) return ConveyorAdmissionStatus.Full;
+            return TryReserveCore(destination, source, out reservation);
+        }
+
+        private ConveyorAdmissionStatus TryReserveCore(in ConveyorAdmissionRequest request,
+            ConveyorPayloadHandle source, out ConveyorBackendReservation reservation)
         {
             RequireMutable();
             reservation = default;
@@ -133,7 +164,8 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             if (!ConveyorValidation.IsFinite(position)) return ConveyorAdmissionStatus.Unsupported;
             position = ConveyorValidation.Wrap(position, _context.Path.Length);
             double length = slots * SlotSpacing;
-            if (_freeReservationCount == 0 || Count + _pendingReservations >= _records.Length) return ConveyorAdmissionStatus.Full;
+            if (_freeReservationCount == 0 || (!source.IsValid && Count + _pendingReservations >= _records.Length))
+                return ConveyorAdmissionStatus.Full;
             int cell = -1;
             if (_indexed != null)
             {
@@ -147,8 +179,10 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             long token = ((long)_serial << 32) | (uint)(index + 1);
             _reservations[index] = new Reservation
             {
-                Token = token, Channel = request.Channel, Position = position, Length = length, Cell = cell
+                Token = token, Channel = request.Channel, Position = position, Length = length, Cell = cell,
+                TransferSource = source
             };
+            if (source.IsValid) _records[source.Slot].TransferReservation = token;
             _pendingReservations++;
             reservation = new ConveyorBackendReservation(this, token);
             return ConveyorAdmissionStatus.Accepted;
@@ -175,12 +209,15 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
                 || _records[handle.Slot].Active) throw new InvalidOperationException("Invalid admission commit.");
             int index = unchecked((int)(uint)reservation.Token) - 1;
             Reservation pending = _reservations[index];
+            if (pending.TransferSource.IsValid && pending.TransferSource != handle)
+                throw new InvalidOperationException("A self-transfer reservation belongs to its original full handle.");
             _records[handle.Slot] = new Record
             {
                 Active = true, Handle = handle, Channel = pending.Channel, Length = pending.Length,
                 LogicalDistance = ConveyorValidation.Wrap(pending.Position - _offsets[pending.Channel], _context.Path.Length),
                 WaitingGate = -1, IgnoreInitialGate = true, Cell = pending.Cell
             };
+            if (_cellOwners != null) _cellOwners[pending.Cell] = handle.Slot;
             ReleaseReservation(index, false);
             Count++;
         }
@@ -189,7 +226,11 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         {
             RequireMutable();
             if (!Contains(handle)) throw new InvalidOperationException("Payload is not owned by this backend.");
-            if (_indexed != null) _indexed.Release(_records[handle.Slot].Cell);
+            if (_indexed != null)
+            {
+                _indexed.Release(_records[handle.Slot].Cell);
+                _cellOwners[_records[handle.Slot].Cell] = -1;
+            }
             _records[handle.Slot] = default;
             Count--;
         }
@@ -198,12 +239,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         {
             RequireAlive();
             if (!Contains(handle)) { state = default; return false; }
-            Record record = _records[handle.Slot];
-            double distance = Distance(record);
-            state = new ConveyorTransportState(handle,
-                _indexed == null ? _context.Path.EvaluateLane(distance, record.Channel, _context.Channels, _context.Width)
-                    : _indexed.EvaluateLane(distance, record.Channel),
-                record.Channel, distance, record.WaitingGate);
+            state = CreateState(handle.Slot);
             return true;
         }
 
@@ -216,7 +252,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             for (int index = 0; index < _records.Length; index++)
             {
                 if (!_records[index].Active) continue;
-                TryGetState(_records[index].Handle, out destination[count++]);
+                destination[count++] = CreateState(index);
             }
             return count;
         }
@@ -234,6 +270,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
                 _arrivalGates[channel] = -1;
             }
             FindGateEncounters();
+            _stepSeconds = deltaTime;
             _prepared = true;
         }
 
@@ -243,6 +280,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             if (!_prepared) throw new InvalidOperationException("No prepared step exists.");
             for (int channel = 0; channel < _context.Channels; channel++)
                 _offsets[channel] = ConveyorValidation.Wrap(_offsets[channel] + _movement[channel], _context.Path.Length);
+            _poseStamp++; // Lane phases changed; every cached pose is stale.
             for (int index = 0; index < _records.Length; index++)
             {
                 if (_records[index].Active && _movement[_records[index].Channel] > Epsilon)
@@ -253,6 +291,8 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
                 if (_arrivals[channel].IsValid)
                     _records[_arrivals[channel].Slot].WaitingGate = _arrivalGates[channel];
             }
+            if (SpacingEqualizationSpeed > 0 && _indexed != null && !_suspended && _stepSeconds > 0 && !HasActiveGate())
+                EqualizeSpacing(SpacingEqualizationSpeed * _stepSeconds);
             _prepared = false;
         }
 
@@ -350,11 +390,109 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             return CircularGap(position, Distance(record)) >= (record.Length + slots * SlotSpacing) * 0.5 - Epsilon;
         }
 
+        public void SetSpacingEqualization(double speed, double maximumSpacing)
+        {
+            RequireMutable();
+            if (!ConveyorValidation.IsFinite(speed) || speed < 0) throw new ArgumentOutOfRangeException(nameof(speed));
+            if (double.IsNaN(maximumSpacing) || maximumSpacing < SlotSpacing - Epsilon)
+                throw new ArgumentOutOfRangeException(nameof(maximumSpacing), "Spacing cannot be tighter than one slot.");
+            if (_indexed == null && speed > 0) throw new NotSupportedException("Only indexed lanes equalize spacing.");
+            SpacingEqualizationSpeed = speed;
+            SpacingEqualizationMaximum = maximumSpacing;
+        }
+
+        public bool TryGetSpacingDrift(ConveyorPayloadHandle handle, out double drift)
+        {
+            if (_disposed || !Contains(handle)) { drift = 0; return false; }
+            drift = _records[handle.Slot].Drift;
+            return true;
+        }
+
         public void SetSuspended(bool suspended) { RequireMutable(); _suspended = suspended; }
         public void Dispose() { if (_disposed) return; _disposed = true; Count = 0; }
         #endregion
 
         #region Private Methods
+        /// <summary>
+        /// Sand falls behind: in each lane the head (the grain ahead of the widest empty stretch) stays, and the grains
+        /// behind it drift back until consecutive grains are <c>min(loop / n, maximum)</c> apart. Grains never move forward,
+        /// so sparse sand is left alone, and the maximum stops a small amount of sand from thinning over the whole loop.
+        /// A grain claims one free cell behind it at a time, then glides its pose there by at most <paramref name="travel"/>
+        /// path units per step; it never shares a cell or overtakes and is only re-targeted after it arrives. The signed
+        /// glide accumulates in <see cref="Record.Drift"/> for presentation (rolling). Held lanes do not drift.
+        /// </summary>
+        private void EqualizeSpacing(double travel)
+        {
+            double length = _context.Path.Length;
+            for (int index = 0; index < _records.Length; index++)
+            {
+                ref Record record = ref _records[index];
+                if (!record.Active || _holds[record.Channel]) continue;
+                double home = _indexed.LogicalDistance(record.Cell);
+                double delta = SignedGap(home, record.LogicalDistance);
+                if (Math.Abs(delta) < Epsilon) continue;
+                double step = Math.Abs(delta) <= travel ? delta : Math.Sign(delta) * travel;
+                record.LogicalDistance = Math.Abs(delta) <= travel ? home
+                    : ConveyorValidation.Wrap(record.LogicalDistance + step, length);
+                record.Drift += step;
+                record.PoseStamp = 0;
+            }
+            int channels = _context.Channels, slots = SlotsPerLane;
+            for (int channel = 0; channel < channels; channel++)
+            {
+                if (_holds[channel]) continue;
+                int count = 0;
+                for (int slot = 0; slot < slots; slot++)
+                {
+                    int owner = _cellOwners[slot * channels + channel];
+                    if (owner >= 0) _laneOwners[count++] = owner;
+                }
+                if (count < 2 || count == slots) continue;
+                double spacing = Math.Min((double)slots / count, SpacingEqualizationMaximum / SlotSpacing);
+                // Head: the grain with the widest gap ahead of it (slots increase in travel direction).
+                int head = 0, widest = -1;
+                for (int k = 0; k < count; k++)
+                {
+                    int here = _records[_laneOwners[k]].Cell / channels;
+                    int ahead = k + 1 < count ? _records[_laneOwners[k + 1]].Cell / channels : _records[_laneOwners[0]].Cell / channels + slots;
+                    if (ahead - here > widest) { widest = ahead - here; head = k; }
+                }
+                int headSlot = _records[_laneOwners[head]].Cell / channels;
+                // Tail first, so a packed run can all step back in the same tick.
+                for (int rank = count - 1; rank >= 1; rank--)
+                {
+                    int k = ((head - rank) % count + count) % count;
+                    ref Record record = ref _records[_laneOwners[k]];
+                    if (record.WaitingGate >= 0 || record.TransferReservation != 0
+                        || Math.Abs(SignedGap(_indexed.LogicalDistance(record.Cell), record.LogicalDistance)) >= Epsilon) continue;
+                    int slot = record.Cell / channels;
+                    int behind = ((headSlot - slot) % slots + slots) % slots;
+                    if (rank * spacing - behind < 1) continue;
+                    int target = (slot - 1 + slots) % slots;
+                    int cell = target * channels + channel;
+                    if (_cellOwners[cell] >= 0 || !_indexed.TryReserve(cell)) continue;
+                    _indexed.Release(record.Cell);
+                    _cellOwners[record.Cell] = -1;
+                    _cellOwners[cell] = _laneOwners[k];
+                    record.Cell = cell;
+                }
+            }
+        }
+
+        private bool HasActiveGate()
+        {
+            for (int index = 0; index < _gates.Count; index++)
+                if (_gates[index].Active) return true;
+            return false;
+        }
+
+        /// <summary>Shortest signed route offset from <paramref name="from"/> to <paramref name="to"/>.</summary>
+        private double SignedGap(double to, double from)
+        {
+            double length = _context.Path.Length;
+            return ConveyorValidation.Wrap(to - from + length * 0.5, length) - length * 0.5;
+        }
+
         private void FindGateEncounters()
         {
             if (_gates.Count == 0) return;
@@ -410,6 +548,9 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
 
         private void ReleaseReservation(int index, bool releaseCell = true)
         {
+            Reservation pending = _reservations[index];
+            if (Contains(pending.TransferSource) && _records[pending.TransferSource.Slot].TransferReservation == pending.Token)
+                _records[pending.TransferSource.Slot].TransferReservation = 0;
             if (releaseCell && _indexed != null) _indexed.Release(_reservations[index].Cell);
             _reservations[index] = default;
             _freeReservations[_freeReservationCount++] = index;
@@ -417,7 +558,24 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         }
 
         private double CircularGap(double a, double b) { double delta = Math.Abs(a - b); return Math.Min(delta, _context.Path.Length - delta); }
-        private double Distance(Record record) => ConveyorValidation.Wrap(record.LogicalDistance + _offsets[record.Channel], _context.Path.Length);
+        /// <summary>
+        /// Pose is a pure function of distance and channel. Both are fixed for a record until lane phases advance or the
+        /// slot is rewritten (a new record starts at stamp 0), so publications between steps reuse the same evaluation.
+        /// </summary>
+        private ConveyorTransportState CreateState(int slot)
+        {
+            ref Record record = ref _records[slot];
+            double distance = Distance(record);
+            if (record.PoseStamp != _poseStamp)
+            {
+                record.Pose = _indexed == null ? _context.Path.EvaluateLane(distance, record.Channel, _context.Channels, _context.Width)
+                    : _indexed.EvaluateLane(distance, record.Channel);
+                record.PoseStamp = _poseStamp;
+            }
+            return new ConveyorTransportState(record.Handle, record.Pose, record.Channel, distance, record.WaitingGate);
+        }
+
+        private double Distance(Record record) =>ConveyorValidation.Wrap(record.LogicalDistance + _offsets[record.Channel], _context.Path.Length);
         private bool Contains(ConveyorPayloadHandle handle) => (uint)handle.Slot < (uint)_records.Length
             && _records[handle.Slot].Active && _records[handle.Slot].Handle == handle;
         private void RequireAlive() { if (_disposed) throw new ObjectDisposedException(nameof(LogicalLaneBackend)); }
@@ -435,9 +593,22 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             internal int WaitingGate;
             internal bool IgnoreInitialGate;
             internal int Cell;
+            internal Pose Pose;
+            internal long PoseStamp;
+            internal long TransferReservation;
+            /// <summary>Signed spacing glide accumulated since admission, in path units (negative = fell behind).</summary>
+            internal double Drift;
         }
 
-        private struct Reservation { internal long Token; internal int Channel; internal double Position; internal double Length; internal int Cell; }
+        private struct Reservation
+        {
+            internal long Token;
+            internal int Channel;
+            internal double Position;
+            internal double Length;
+            internal int Cell;
+            internal ConveyorPayloadHandle TransferSource;
+        }
         private struct Gate { internal bool Active; internal int Channel; internal double Distance; }
         #endregion
     }

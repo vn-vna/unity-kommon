@@ -16,17 +16,13 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             var indices = new int[path.PointCount * sides * 6];
             for (int point = 0; point < path.PointCount; point++)
             {
-                Vector3 incoming = (path.GetPoint(point) - path.GetPoint((point + path.PointCount - 1) % path.PointCount)).normalized;
-                Vector3 outgoing = (path.GetPoint((point + 1) % path.PointCount) - path.GetPoint(point)).normalized;
-                Vector3 tangent = incoming + outgoing;
-                if (tangent.sqrMagnitude < 0.0001f) throw new ArgumentException("A rim cannot make a reversing cusp.");
-                Vector3 right = Vector3.Cross(path.Up, tangent.normalized).normalized;
-                Vector3 center = path.GetPoint(point) + right * lateralOffset + path.Up * height;
+                Vector3 lateralMiter = ConveyorGeometryJoin.GetLateralMiter(path, point);
+                Vector3 center = path.GetPoint(point) + lateralMiter * lateralOffset + path.Up * height;
                 for (int side = 0; side < sides; side++)
                 {
                     float angle = side * Mathf.PI * 2 / sides;
                     vertices[point * sides + side] = worldToLocal.MultiplyPoint3x4(center
-                        + radius * (right * Mathf.Cos(angle) + path.Up * Mathf.Sin(angle)));
+                        + radius * (lateralMiter * Mathf.Cos(angle) + path.Up * Mathf.Sin(angle)));
                     int a = point * sides + side;
                     int b = point * sides + (side + 1) % sides;
                     int c = ((point + 1) % path.PointCount) * sides + side;
