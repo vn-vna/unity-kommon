@@ -100,7 +100,7 @@ namespace Com.Scheherazade.Common.UserInterface.Hosting
         {
             if (string.IsNullOrWhiteSpace(source)) throw new InvalidDataException("UI Lua controller source is empty.");
             if (Encoding.UTF8.GetByteCount(source) > UIPluginDefinition.MaximumSourceBytes)
-                throw new InvalidDataException("UI Lua controller exceeds its 64 KiB source budget.");
+                throw new InvalidDataException("UI Lua controller exceeds its 4 MiB source budget.");
         }
 
         private LuaFunction RequiredFunction(string name) => _controller.Get<LuaFunction>(name)

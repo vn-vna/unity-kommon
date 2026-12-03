@@ -1,0 +1,10 @@
+{
+    "name": "Com.Scheherazade.ItemDatabase.SavedDebug.EditorTests",
+    "references": ["Com.Scheherazade.ItemDatabase", "Com.Scheherazade.ItemDatabase.Editor"],
+    "overrideReferences": true,
+    "precompiledReferences": ["nunit.framework.dll", "Newtonsoft.Json.dll"],
+    "includePlatforms": ["Editor"],
+    "optionalUnityReferences": ["TestAssemblies"],
+    "defineConstraints": ["!SCHEHERAZADE_DISABLE_ITEM_DATABASE"],
+    "autoReferenced": false
+}

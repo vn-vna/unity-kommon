@@ -109,7 +109,7 @@ namespace Com.Scheherazade.Common.UserInterface.Hosting.Tests
         [Test]
         public void OversizedControllerFailsBeforeCreatingLuaEnvironment()
         {
-            Assert.Throws<InvalidDataException>(() => new UILuaRuntime(new string('x', 65537), null, "@oversized"));
+            Assert.Throws<InvalidDataException>(() => new UILuaRuntime(new string('x', UIPluginDefinition.MaximumSourceBytes + 1), null, "@oversized"));
         }
 
         [TestCase("Lua 5.3", false, false, false, true)]

@@ -138,7 +138,7 @@ namespace Com.Scheherazade.Common.UserInterface.Hosting.Editor
                     if (!File.Exists(source)) { result.Issues.Add("Authoring input is missing: " + source); continue; }
                     if (new FileInfo(source).Length > UIPluginDefinition.MaximumSourceBytes)
                     {
-                        result.Issues.Add("Authoring text input exceeds 64 KiB: " + source);
+                        result.Issues.Add("Authoring text input exceeds 4 MiB: " + source);
                         continue;
                     }
                     hashInput += "\n" + source + ":" + FileHash(source);

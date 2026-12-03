@@ -18,7 +18,7 @@ namespace Com.Scheherazade.Common.UserInterface.Hosting
     {
         #region Constants
         public const int CurrentHostApiVersion = 1;
-        public const int MaximumSourceBytes = 64 * 1024;
+        public const int MaximumSourceBytes = 4 * 1024 * 1024;
         public const int MaximumModules = 32;
         public const int MaximumWindows = 64;
         #endregion
@@ -86,7 +86,7 @@ namespace Com.Scheherazade.Common.UserInterface.Hosting
                 string source = module.source.text;
                 if (string.IsNullOrWhiteSpace(source)) throw new InvalidDataException("Empty UI Lua module: " + module.moduleName);
                 total = checked(total + Encoding.UTF8.GetByteCount(source));
-                if (total > MaximumSourceBytes) throw new InvalidDataException("UI plugin exceeds its 64 KiB total Lua source budget.");
+                if (total > MaximumSourceBytes) throw new InvalidDataException("UI plugin exceeds its 4 MiB total Lua source budget.");
             }
             if (entryModule == null || !names.Contains(entryModule)) throw new InvalidDataException("UI plugin entry module is missing.");
             ValidateWindowIds(screens, "screen");

@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
+using Com.Scheherazade.Common.Editor.Toolkit;
 using Com.Scheherazade.Common.ItemDatabase;
 using Com.Scheherazade.Common.Logging;
 using UnityEditor;
@@ -17,7 +20,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
     /// Card-based management of item definitions, discoverable tags,
     /// the middleware pipeline, and a read-only configuration preview.
     /// </summary>
-    internal sealed class ItemDatabaseSettingsProvider : SettingsProvider
+    internal sealed partial class ItemDatabaseSettingsProvider : SettingsProvider
     {
         #region Constants
 
@@ -34,10 +37,11 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             "ItemDatabaseSettingsProvider_OwnerFilter";
 
         private static readonly string[] TabNames =
-            { "Definitions", "Tags", "Middlewares", "Validation", "Live Preview" };
+            { L10n.Tr("Definitions"), L10n.Tr("Tags"), L10n.Tr("Middlewares"),
+              L10n.Tr("Validation"), L10n.Tr("Live Preview") };
 
         private static readonly string[] DefinitionSortOptions =
-            { "ID (A-Z)", "ID (Z-A)", "Most Issues", "Tag Count" };
+            { L10n.Tr("ID (A-Z)"), L10n.Tr("ID (Z-A)"), L10n.Tr("Most Direct Issues"), L10n.Tr("Tag Count") };
 
         #endregion
 
@@ -46,7 +50,13 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
         private ItemDatabaseConfiguration _config;
         private int _selectedTabIndex;
         private int _ownerFilterIndex;
-        private Vector2 _scrollPosition;
+        private readonly Vector2[] _tabScrollPositions = new Vector2[TabNames.Length];
+        private float _contentWidth;
+        private float _measuredWidth;
+        private bool _showValidationActions;
+        private bool _focusNavigation;
+        private static GUIStyle _wrappedFoldout;
+        private const string NavigationControl = "ItemDatabase.Dashboard.Tab";
         private Vector2 _liveScrollPosition;
         private string _searchText = string.Empty;
         private string _newDefinitionId = string.Empty;
@@ -57,7 +67,10 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
         private bool _showOnlyValidationErrors;
         private IReadOnlyList<ItemDatabaseDiagnostic> _diagnostics
             = Array.Empty<ItemDatabaseDiagnostic>();
+        private readonly Dictionary<Object, int> _issuesByContext = new Dictionary<Object, int>();
+        private readonly Dictionary<Object, int> _observedDirtyCounts = new Dictionary<Object, int>();
         private bool _diagnosticsDirty = true;
+        private bool _projectStateChanged;
         private string _lastGuiError;
         private string[] _configurationConflictPaths = Array.Empty<string>();
 
@@ -113,8 +126,14 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             try
             {
                 base.OnGUI(searchContext);
+                MeasureContentWidth();
 
-                _config = LoadSettings();
+                if (Event.current.type == EventType.Layout)
+                {
+                    RefreshProjectStateIfNeeded();
+                    if (_config != null) ObserveConfigurationChanges();
+                    RefreshDiagnosticsIfNeeded();
+                }
                 if (_config == null)
                 {
                     DrawManagerCardHeader();
@@ -123,30 +142,21 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                     return;
                 }
 
-                RefreshDiagnosticsIfNeeded();
-
                 DrawManagerCardHeader();
                 DrawConfigurationConflicts();
 
                 EditorGUILayout.Space();
-                int newTab = GUILayout.Toolbar(_selectedTabIndex, TabNames);
-                if (newTab != _selectedTabIndex)
-                {
-                    _selectedTabIndex = newTab;
-                    EditorPrefs.SetInt(TabPrefKey, _selectedTabIndex);
-                    DestroyInlineEditors();
-                }
+                DrawNavigation();
                 EditorGUILayout.Space();
 
-                Rect dividerRect = EditorGUILayout.GetControlRect(false, 1f);
-                EditorGUI.DrawRect(dividerRect,
-                    new Color(0.5f, 0.5f, 0.5f, 0.3f));
+                EditorGUI.DrawRect(EditorGUILayout.GetControlRect(false, 1f),
+                    EditorWorkbenchTokens.Divider);
                 EditorGUILayout.Space();
 
                 using (var scrollView = new EditorGUILayout.ScrollViewScope(
-                           _scrollPosition))
+                           _tabScrollPositions[_selectedTabIndex]))
                 {
-                    _scrollPosition = scrollView.scrollPosition;
+                    _tabScrollPositions[_selectedTabIndex] = scrollView.scrollPosition;
                     switch (_selectedTabIndex)
                     {
                         case 0: DrawDefinitionsTab(); break;
@@ -192,12 +202,84 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         public override void OnDeactivate()
         {
+            DeactivateSavedDataDebugger();
             Undo.undoRedoPerformed -= HandleProjectStateChanged;
             EditorApplication.projectChanged -= HandleProjectStateChanged;
             base.OnDeactivate();
             DestroyInlineEditors();
             EditorPrefs.SetInt(TabPrefKey, _selectedTabIndex);
             EditorPrefs.SetInt(OwnerFilterPrefKey, _ownerFilterIndex);
+        }
+
+        partial void DrawSavedDataDebugger();
+        partial void DeactivateSavedDataDebugger();
+
+        private void MeasureContentWidth()
+        {
+            // Use the SettingsProvider's actual allocated rect, not the host
+            // window width (which also includes the Project Settings tree).
+            var rect = EditorGUILayout.GetControlRect(false, 1f, GUILayout.ExpandWidth(true));
+            if (Event.current.type == EventType.Repaint)
+                _measuredWidth = rect.width;
+            else if (Event.current.type == EventType.Layout)
+                _contentWidth = _measuredWidth;
+        }
+
+        private bool FitsRow(float reserve, GUIStyle style, params string[] labels)
+        {
+            return _contentWidth >= reserve + labels.Sum(label =>
+                style.CalcSize(new GUIContent(label)).x + style.margin.horizontal);
+        }
+
+        private void DrawNavigation()
+        {
+            // Native popup keeps a single keyboard focus target across widths;
+            // a GUILayout.Toolbar button grid does not provide that contract.
+            string section = L10n.Tr("Section");
+            float widest = TabNames.Max(name =>
+                EditorStyles.popup.CalcSize(new GUIContent(name)).x);
+            float labelWidth = EditorStyles.label.CalcSize(new GUIContent(section)).x + 10f;
+            float width = widest + labelWidth + 20f;
+            bool inline = _contentWidth >= width + 12f;
+            int next;
+            if (inline)
+            {
+                float previousLabelWidth = EditorGUIUtility.labelWidth;
+                try
+                {
+                    EditorGUIUtility.labelWidth = labelWidth;
+                    GUI.SetNextControlName(NavigationControl);
+                    next = EditorGUILayout.Popup(section, _selectedTabIndex, TabNames, GUILayout.Width(width));
+                }
+                finally
+                {
+                    EditorGUIUtility.labelWidth = previousLabelWidth;
+                }
+            }
+            else
+            {
+                EditorGUILayout.LabelField(section, EditorStyles.miniBoldLabel);
+                GUI.SetNextControlName(NavigationControl);
+                next = EditorGUILayout.Popup(_selectedTabIndex, TabNames);
+            }
+            if (_focusNavigation && Event.current.type == EventType.Repaint)
+            {
+                GUI.FocusControl(NavigationControl);
+                _focusNavigation = false;
+            }
+            SelectTab(next);
+        }
+
+        private void SelectTab(int tab, bool redraw = false)
+        {
+            if (tab != _selectedTabIndex)
+            {
+                _selectedTabIndex = tab;
+                EditorPrefs.SetInt(TabPrefKey, tab);
+            }
+            else if (!redraw) return;
+            _focusNavigation = true;
+            GUIUtility.ExitGUI();
         }
 
         #endregion
@@ -208,50 +290,54 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
         {
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
+                EditorGuiLayout.DrawSectionHeader(L10n.Tr("Item Database Configuration"));
+                if (_config == null) return;
+
+                bool dirty = IsConfigurationAssetDirty();
+                string state = L10n.Tr("Configured");
+                string assetState = dirty
+                    ? L10n.Tr("Unsaved configuration changes")
+                    : L10n.Tr("No unsaved configuration changes");
+                EditorGUILayout.LabelField($"{state}  ·  {assetState}", EditorStyles.wordWrappedLabel);
+                EditorGUILayout.LabelField(string.Format(
+                    L10n.Tr("Definitions: {0}  |  Tags: {1}  |  Middlewares: {2}  |  Errors: {3}  |  Warnings: {4}"),
+                    _config.ItemDefinitions.Length, _config.TagDefinitions.Length,
+                    _config.MiddlewareTypeNames.Length, CountBlockingErrors(),
+                    CountDiagnostics(ItemDatabaseDiagnosticSeverity.Warning)), EditorStyles.wordWrappedMiniLabel);
+
+                string ping = L10n.Tr("Ping");
+                string validate = L10n.Tr("Validate");
+                string save = L10n.Tr("Save");
+                using (new ActionStripScope(FitsRow(32f, EditorStyles.miniButton, ping, validate, save)))
                 {
-                    EditorGUILayout.LabelField(
-                        "Item Database Configuration", EditorStyles.boldLabel);
-                    GUILayout.FlexibleSpace();
-
-                    bool hasConfig = _config != null;
-                    DrawBadge(hasConfig ? "ACTIVE" : "MISSING",
-                        hasConfig
-                            ? new Color(0.2f, 0.7f, 0.2f)
-                            : new Color(0.8f, 0.3f, 0.2f));
-
-                    if (hasConfig && GUILayout.Button("Ping", GUILayout.Width(50)))
-                    {
+                    if (GUILayout.Button(ping, EditorStyles.miniButton))
                         EditorGUIUtility.PingObject(_config);
-                    }
-
-                    if (hasConfig
-                        && GUILayout.Button("Validate", GUILayout.Width(68)))
+                    if (GUILayout.Button(validate, EditorStyles.miniButton))
+                        ValidateFromDashboard();
+                    using (new EditorGUI.DisabledScope(!dirty || !CanEditConfiguration))
                     {
-                        _selectedTabIndex = 3;
-                        EditorPrefs.SetInt(TabPrefKey, _selectedTabIndex);
-                    }
-
-                    using (new EditorGUI.DisabledScope(
-                               !hasConfig || !IsConfigurationAssetDirty()))
-                    {
-                        if (GUILayout.Button("Save", GUILayout.Width(52)))
-                        {
+                        if (GUILayout.Button(save, EditorStyles.miniButton))
                             SaveConfigurationAsset();
-                        }
                     }
                 }
+            }
+        }
 
-                if (_config != null)
-                {
-                    EditorGUILayout.LabelField(
-                        $"Definitions: {_config.ItemDefinitions.Length}"
-                        + $"  |  Tags: {_config.TagDefinitions.Length}"
-                        + $"  |  Middlewares: {_config.MiddlewareTypeNames.Length}"
-                        + $"  |  Validation: {CountBlockingErrors()} errors, "
-                        + $"{CountDiagnostics(ItemDatabaseDiagnosticSeverity.Warning)} warnings",
-                        EditorStyles.miniLabel);
-                }
+        private sealed class ActionStripScope : IDisposable
+        {
+            private readonly bool _horizontal;
+
+            internal ActionStripScope(bool horizontal)
+            {
+                _horizontal = horizontal;
+                if (horizontal) EditorGUILayout.BeginHorizontal();
+                else EditorGUILayout.BeginVertical();
+            }
+
+            public void Dispose()
+            {
+                if (_horizontal) EditorGUILayout.EndHorizontal();
+                else EditorGUILayout.EndVertical();
             }
         }
 
@@ -261,23 +347,25 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         private void DrawDefinitionsTab()
         {
-            using (new EditorGUILayout.HorizontalScope())
+            EditorGUILayout.LabelField(L10n.Tr("Search definitions"), EditorStyles.miniBoldLabel);
+            using (new ActionStripScope(FitsRow(195f, EditorStyles.popup, DefinitionSortOptions)))
             {
-                _searchText = EditorGUILayout.TextField(_searchText,
-                    EditorStyles.toolbarSearchField);
+                GUI.SetNextControlName("ItemDatabase.Dashboard.DefinitionSearch");
+                _searchText = EditorGUILayout.TextField(_searchText, EditorStyles.toolbarSearchField);
                 _definitionSortIndex = EditorGUILayout.Popup(
                     _definitionSortIndex,
                     DefinitionSortOptions,
-                    GUILayout.Width(110)
+                    GUILayout.MinWidth(0)
                 );
-
             }
 
-            using (new EditorGUILayout.HorizontalScope())
+            EditorGUILayout.LabelField(L10n.Tr("New Item ID"), EditorStyles.boldLabel);
+            _newDefinitionId = EditorGUILayout.TextField(_newDefinitionId);
+            string generate = L10n.Tr("Generate");
+            string create = L10n.Tr("Create");
+            using (new ActionStripScope(FitsRow(48f, EditorStyles.miniButton, generate, create)))
             {
-                EditorGUILayout.LabelField("New Item ID", GUILayout.Width(82));
-                _newDefinitionId = EditorGUILayout.TextField(_newDefinitionId);
-                if (GUILayout.Button("Generate", GUILayout.Width(72)))
+                if (GUILayout.Button(generate, EditorStyles.miniButton))
                 {
                     _newDefinitionId = GenerateUniqueItemId();
                 }
@@ -286,7 +374,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                     && IsNewDefinitionIdValid(_newDefinitionId);
                 using (new EditorGUI.DisabledScope(!canCreate))
                 {
-                    if (GUILayout.Button("Create", GUILayout.Width(72)))
+                    if (GUILayout.Button(create, EditorStyles.miniButton))
                     {
                         CreateNewDefinition(_newDefinitionId);
                     }
@@ -308,7 +396,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             if (_config.ItemDefinitions.Length == 0)
             {
                 EditorGUILayout.HelpBox(
-                    "No item definitions yet. Click '+ New Definition' to create one.",
+                    L10n.Tr("No item definitions yet. Enter an ID and choose Create."),
                     MessageType.Info);
             }
             else if (definitions.Length == 0)
@@ -339,48 +427,61 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
+                string id = string.IsNullOrEmpty(def.ItemId) ? L10n.Tr("(unnamed)") : def.ItemId;
+                bool expanded = IsFolded(def);
+                _wrappedFoldout ??= new GUIStyle(EditorStyles.foldout)
                 {
-                    bool expanded = IsFolded(def);
-                    bool foldout = EditorGUILayout.Foldout(expanded,
-                        string.IsNullOrEmpty(def.ItemId) ? "(unnamed)" : def.ItemId, true);
-                    if (foldout != expanded) SetFolded(def, foldout);
-
-                    if (isOwned)
-                    {
-                        DrawBadge(
-                            $"Managed by {owner}",
-                            new Color(0.55f, 0.4f, 0.75f)
-                        );
-                    }
-
-                    if (issueCount > 0)
-                    {
-                        DrawBadge(
-                            $"{issueCount} issues",
-                            new Color(0.8f, 0.45f, 0.2f)
-                        );
-                    }
-
-                    GUILayout.FlexibleSpace();
-
-                    if (GUILayout.Button("Ping", EditorStyles.miniButton, GUILayout.Width(44)))
-                        EditorGUIUtility.PingObject(def);
-
-                    using (new EditorGUI.DisabledScope(
-                               (isOwned && !isExternal)
-                               || !CanEditConfiguration))
-                    {
-                        if (DrawSmallDeleteButton())
-                        {
-                            DeleteDefinition(def);
-                            return;
-                        }
-                    }
+                    wordWrap = true,
+                    fixedHeight = 0,
+                    clipping = TextClipping.Clip
+                };
+                var title = new GUIContent(WrapIdentifier(id), id);
+                var titleRect = GUILayoutUtility.GetRect(title, _wrappedFoldout, GUILayout.ExpandWidth(true));
+                bool foldout = EditorGUI.Foldout(titleRect, expanded, title, true, _wrappedFoldout);
+                if (foldout != expanded)
+                {
+                    SetFolded(def, foldout);
+                    GUIUtility.ExitGUI();
                 }
 
-                if (IsFolded(def))
+                if (issueCount > 0)
+                    EditorGUILayout.LabelField(string.Format(
+                        L10n.Tr("Direct definition issues: {0}"), issueCount), EditorStyles.wordWrappedMiniLabel);
+                if (HasRelatedObjectDiagnostics(def))
+                    EditorGUILayout.LabelField(
+                        L10n.Tr("Related object diagnostics — may concern another definition or a default. See Validation."),
+                        EditorStyles.wordWrappedMiniLabel);
+                if (isOwned)
+                    EditorGUILayout.LabelField(string.Format(L10n.Tr("Managed by {0}"), owner),
+                        EditorStyles.wordWrappedMiniLabel);
+
+                if (expanded)
                 {
+                    string ping = L10n.Tr("Ping");
+                    string copy = L10n.Tr("Copy ID");
+                    string unlink = L10n.Tr("Unlink…");
+                    using (new ActionStripScope(FitsRow(48f, EditorStyles.miniButton, ping, copy, unlink)))
+                    {
+                        if (GUILayout.Button(ping, EditorStyles.miniButton))
+                            EditorGUIUtility.PingObject(def);
+                        using (new EditorGUI.DisabledScope(string.IsNullOrEmpty(def.ItemId)))
+                        {
+                            if (GUILayout.Button(copy, EditorStyles.miniButton))
+                                EditorGUIUtility.systemCopyBuffer = def.ItemId;
+                        }
+                        using (new EditorGUI.DisabledScope(
+                                   (isOwned && !isExternal) || !CanEditConfiguration))
+                        {
+                            if (GUILayout.Button(new GUIContent(unlink, L10n.Tr(
+                                "Unlink this definition; retained sub-assets protect incoming references.")),
+                                EditorStyles.miniButton))
+                            {
+                                DeleteDefinition(def);
+                                return;
+                            }
+                        }
+                    }
+
                     if (isExternal)
                     {
                         EditorGUILayout.HelpBox(
@@ -397,10 +498,52 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             }
         }
 
+        // Never mutate the canonical ID used by filtering, tooltips or Copy ID.
+        private static string WrapIdentifier(string id)
+        {
+            if (id.Length < 16) return id;
+            var text = new StringBuilder(id.Length);
+            var elements = StringInfo.GetTextElementEnumerator(id);
+            int run = 0;
+            while (elements.MoveNext())
+            {
+                string part = elements.GetTextElement();
+                text.Append(part);
+                if (++run == 12 || part == "." || part == "-" || part == "_" || part == "/")
+                {
+                    text.Append('\u200B');
+                    run = 0;
+                }
+            }
+            return text.ToString();
+        }
+
         private void MarkConfigDirty()
         {
             ItemDefinitionTagUtils.MarkDirty(_config);
             _diagnosticsDirty = true;
+        }
+
+        private void ObserveConfigurationChanges()
+        {
+            // Observe changes already applied by SerializedObject or authoring
+            // commands, including deferred tag-menu actions and child edits.
+            // No dirty writes or Undo records belong to this observer.
+            var targets = GetConfigurationObjects();
+            foreach (Object target in targets)
+            {
+                int count = EditorUtility.GetDirtyCount(target);
+                if (_observedDirtyCounts.TryGetValue(target, out int previous) && count == previous)
+                    continue;
+                _observedDirtyCounts[target] = count;
+                _diagnosticsDirty = true;
+            }
+            if (_observedDirtyCounts.Count != targets.Count)
+            {
+                foreach (Object previous in _observedDirtyCounts.Keys.ToArray())
+                    if (!targets.Contains(previous)) _observedDirtyCounts.Remove(previous);
+                _diagnosticsDirty = true;
+            }
         }
 
         private void RefreshDiagnosticsIfNeeded()
@@ -410,6 +553,14 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             _diagnostics = _config != null
                 ? ItemDatabaseConfigurationValidator.Validate(_config)
                 : Array.Empty<ItemDatabaseDiagnostic>();
+            _issuesByContext.Clear();
+            foreach (ItemDatabaseDiagnostic diagnostic in _diagnostics)
+            {
+                if (diagnostic.Severity == ItemDatabaseDiagnosticSeverity.Info || diagnostic.Context == null)
+                    continue;
+                _issuesByContext.TryGetValue(diagnostic.Context, out int count);
+                _issuesByContext[diagnostic.Context] = count + 1;
+            }
             _diagnosticsDirty = false;
         }
 
@@ -428,7 +579,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             _diagnosticsDirty = true;
         }
 
-        private IEnumerable<Object> GetConfigurationObjects()
+        private HashSet<Object> GetConfigurationObjects()
         {
             var targets = new HashSet<Object>();
             if (_config == null) return targets;
@@ -529,28 +680,31 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         private void DrawTagsTab()
         {
-            using (new EditorGUILayout.HorizontalScope())
+            string[] ownerFilterOptions = BuildOwnerFilterOptions();
+            string refresh = L10n.Tr("Refresh");
+            float refreshWidth = EditorStyles.miniButton.CalcSize(new GUIContent(refresh)).x;
+            using (new ActionStripScope(FitsRow(190f + refreshWidth, EditorStyles.popup, ownerFilterOptions)))
             {
                 _tagSearchText = EditorGUILayout.TextField(_tagSearchText,
                     EditorStyles.toolbarSearchField);
 
-                if (GUILayout.Button("Refresh", GUILayout.Width(90)))
+                if (GUILayout.Button(refresh, EditorStyles.miniButton))
                 {
                     _cachedTagTypes = null;
+                    GUIUtility.ExitGUI();
                 }
 
-                string[] ownerFilterOptions = BuildOwnerFilterOptions();
                 _ownerFilterIndex = Mathf.Clamp(
                     _ownerFilterIndex,
                     0,
                     ownerFilterOptions.Length - 1
                 );
                 _ownerFilterIndex = EditorGUILayout.Popup(_ownerFilterIndex,
-                    ownerFilterOptions, GUILayout.Width(190));
+                    ownerFilterOptions, GUILayout.MinWidth(0));
             }
             EditorGUILayout.Space();
 
-            Type[] tagTypes = ScanTagTypes();
+            Type[] tagTypes = GetDashboardTagTypes();
 
             foreach (var type in tagTypes)
             {
@@ -565,7 +719,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                             _tagSearchText,
                             StringComparison.OrdinalIgnoreCase) < 0))
                     continue;
-                if (!MatchesOwnerFilter(type, BuildOwnerFilterOptions())) continue;
+                if (!MatchesOwnerFilter(type, ownerFilterOptions)) continue;
 
                 DrawTagInfoCard(type);
             }
@@ -584,29 +738,17 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUILayout.LabelField(type.Name, EditorStyles.boldLabel);
-
-                    if (hasData)
-                        DrawBadge("has data", new Color(0.7f, 0.55f, 0.2f));
-                    else
-                        DrawBadge("marker, no data", new Color(0.55f, 0.4f, 0.75f));
-
-                    GUILayout.FlexibleSpace();
-
-                    if (!string.IsNullOrEmpty(owner))
-                    {
-                        DrawBadge($"Managed by {owner}", new Color(0.55f, 0.4f, 0.75f));
-                    }
-                }
+                EditorGUILayout.LabelField(WrapIdentifier(type.Name), EditorStyles.wordWrappedLabel);
+                if (!string.IsNullOrEmpty(owner))
+                    EditorGUILayout.LabelField(string.Format(L10n.Tr("Managed by {0}"), owner),
+                        EditorStyles.wordWrappedMiniLabel);
 
                 var dataType = TagDataRegistry.GetDataType(type);
                 EditorGUILayout.LabelField(
                     dataType != null
-                        ? $"[TagData] -> {dataType.Name}"
-                        : "(no runtime data — marker tag)",
-                    EditorStyles.miniLabel);
+                        ? $"[TagData] → {WrapIdentifier(dataType.Name)}"
+                        : L10n.Tr("Marker tag — no runtime data"),
+                    EditorStyles.wordWrappedMiniLabel);
 
                 EditorGUILayout.Space();
                 DrawTagDefaultsEditor(
@@ -798,11 +940,12 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                 if (GUILayout.Button("Refresh", GUILayout.Width(90)))
                 {
                     _cachedMiddlewareTypes = null;
+                    GUIUtility.ExitGUI();
                 }
             }
             EditorGUILayout.Space();
 
-            Type[] middlewareTypes = ScanMiddlewareTypes();
+            Type[] middlewareTypes = GetDashboardMiddlewareTypes();
             var configured = new List<string>(_config.MiddlewareTypeNames ?? Array.Empty<string>());
 
             string[] unresolved = configured
@@ -870,33 +1013,21 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
+                EditorGUILayout.LabelField(WrapIdentifier(type.Name), EditorStyles.wordWrappedLabel);
+                string state = isEnabled ? L10n.Tr("Enabled") : L10n.Tr("Disabled");
+                string summary = string.Format(L10n.Tr("{0}  ·  Priority: {1}"), state, GetMiddlewarePriority(type));
+                string action = isEnabled ? L10n.Tr("Disable") : L10n.Tr("Enable");
+                using (new ActionStripScope(FitsRow(220f, EditorStyles.miniButton, action)))
                 {
-                    EditorGUILayout.LabelField(type.Name, EditorStyles.boldLabel);
-
-                    DrawBadge($"Priority: {GetMiddlewarePriority(type)}",
-                        new Color(0.7f, 0.55f, 0.2f));
-
-                    if (isEnabled) DrawBadge("ENABLED", new Color(0.2f, 0.7f, 0.2f));
-
-                    GUILayout.FlexibleSpace();
-
+                    EditorGUILayout.LabelField(summary, EditorStyles.wordWrappedMiniLabel);
                     using (new EditorGUI.DisabledScope(!CanEditConfiguration))
                     {
-                        if (isEnabled)
+                        if (GUILayout.Button(action, EditorStyles.miniButton))
                         {
-                            if (GUILayout.Button("Disable", GUILayout.Width(70)))
-                            {
-                                configured.Remove(typeName);
-                                SaveMiddlewareList(configured);
-                                return;
-                            }
-                        }
-                        else if (GUILayout.Button("Enable", GUILayout.Width(70)))
-                        {
-                            configured.Add(typeName);
+                            if (isEnabled) configured.Remove(typeName);
+                            else configured.Add(typeName);
                             SaveMiddlewareList(configured);
-                            return;
+                            GUIUtility.ExitGUI();
                         }
                     }
                 }
@@ -928,35 +1059,14 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
             if (interfaces.Count == 0)
             {
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    DrawBadge("NO HOOKS", new Color(0.5f, 0.5f, 0.5f));
-                    EditorGUILayout.LabelField(
-                        "Manual middleware — call its methods directly (e.g. ExpireNow()).",
-                        EditorStyles.miniLabel);
-                }
+                EditorGUILayout.LabelField(
+                    L10n.Tr("No hooks — call this middleware directly (e.g. ExpireNow())."),
+                    EditorStyles.wordWrappedMiniLabel);
                 return;
             }
 
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                DrawBadge("HOOKS", new Color(0.35f, 0.5f, 0.7f));
-
-                foreach (var iface in interfaces)
-                {
-                    string label = iface
-                        .Replace("IItemDatabase", "")
-                        .Replace("Middleware", "");
-                    bool isBefore = label.StartsWith("Before");
-                    DrawBadge(label, isBefore
-                        ? new Color(0.4f, 0.55f, 0.75f)
-                        : new Color(0.45f, 0.65f, 0.45f));
-                }
-            }
-
-            EditorGUILayout.LabelField(
-                "Implements: " + string.Join(", ", interfaces),
-                EditorStyles.miniLabel);
+            EditorGUILayout.LabelField(string.Format(L10n.Tr("Hooks: {0}"),
+                string.Join(", ", interfaces.Select(WrapIdentifier))), EditorStyles.wordWrappedMiniLabel);
         }
 
         #endregion
@@ -970,59 +1080,50 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUILayout.LabelField(
-                        "Configuration Validation",
-                        EditorStyles.boldLabel
-                    );
-                    GUILayout.FlexibleSpace();
-                    DrawBadge(
-                        $"{errorCount} errors",
-                        errorCount > 0
-                            ? new Color(0.8f, 0.3f, 0.2f)
-                            : new Color(0.2f, 0.7f, 0.2f)
-                    );
-                    DrawBadge(
-                        $"{warningCount} warnings",
-                        warningCount > 0
-                            ? new Color(0.8f, 0.55f, 0.2f)
-                            : new Color(0.2f, 0.7f, 0.2f)
-                    );
-                }
+                EditorGuiLayout.DrawSectionHeader(L10n.Tr("Configuration Validation"));
+                EditorGUILayout.LabelField(string.Format(
+                    L10n.Tr("Errors: {0}  |  Warnings: {1}"), errorCount, warningCount),
+                    EditorStyles.wordWrappedLabel);
 
                 EditorGUILayout.LabelField(
                     errorCount > 0
-                        ? "Build is blocked by validation errors; runtime also "
-                            + "rejects invalid schema invariants."
-                        : "No blocking configuration errors were found.",
+                        ? L10n.Tr("Build is blocked by validation errors; runtime also rejects invalid schema invariants.")
+                        : L10n.Tr("No blocking configuration errors were found."),
                     EditorStyles.wordWrappedMiniLabel
                 );
             }
 
-            using (new EditorGUILayout.HorizontalScope())
+            bool errorsOnly = EditorGUILayout.ToggleLeft(L10n.Tr("Errors only"), _showOnlyValidationErrors);
+            if (errorsOnly != _showOnlyValidationErrors)
             {
-                _showOnlyValidationErrors = GUILayout.Toggle(
-                    _showOnlyValidationErrors,
-                    "Errors only",
-                    EditorStyles.miniButton,
-                    GUILayout.Width(90)
-                );
-
-                GUILayout.FlexibleSpace();
+                _showOnlyValidationErrors = errorsOnly;
+                GUIUtility.ExitGUI();
+            }
+            bool showActions = EditorGUILayout.Foldout(_showValidationActions, L10n.Tr("Repair actions"), true);
+            if (showActions != _showValidationActions)
+            {
+                _showValidationActions = showActions;
+                GUIUtility.ExitGUI();
+            }
+            if (_showValidationActions)
+            {
+                string defaults = L10n.Tr("Clone Shared Defaults");
+                string metadata = L10n.Tr("Clone Shared Metadata");
+                string names = L10n.Tr("Normalize Names");
+                using (new ActionStripScope(FitsRow(48f, EditorStyles.miniButton, defaults, metadata, names)))
                 using (new EditorGUI.DisabledScope(!CanEditConfiguration))
                 {
-                    if (GUILayout.Button("Clone Shared Defaults", GUILayout.Width(150)))
+                    if (GUILayout.Button(defaults, EditorStyles.miniButton))
                     {
                         MaterializeSharedDefaultReferences();
                     }
 
-                    if (GUILayout.Button("Clone Shared Metadata", GUILayout.Width(155)))
+                    if (GUILayout.Button(metadata, EditorStyles.miniButton))
                     {
                         MaterializeSharedMetadata();
                     }
 
-                    if (GUILayout.Button("Normalize Names", GUILayout.Width(120)))
+                    if (GUILayout.Button(names, EditorStyles.miniButton))
                     {
                         NormalizeSubAssetNames();
                     }
@@ -1041,7 +1142,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             if (diagnostics.Length == 0)
             {
                 EditorGUILayout.HelpBox(
-                    "No diagnostics match the current filter.",
+                    L10n.Tr("No diagnostics match the current filter."),
                     MessageType.Info
                 );
                 return;
@@ -1057,40 +1158,24 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
         {
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
+                string severity = diagnostic.Severity == ItemDatabaseDiagnosticSeverity.Error
+                    ? L10n.Tr("Error") : diagnostic.Severity == ItemDatabaseDiagnosticSeverity.Warning
+                        ? L10n.Tr("Warning") : L10n.Tr("Info");
+                string heading = $"{severity}  ·  {WrapIdentifier(diagnostic.Code)}";
+                string ping = L10n.Tr("Ping");
+                bool inline = FitsRow(48f, EditorStyles.miniLabel, heading)
+                    && FitsRow(100f + EditorStyles.miniLabel.CalcSize(new GUIContent(heading)).x,
+                        EditorStyles.miniButton, ping);
+                using (new ActionStripScope(inline))
                 {
-                    Color color;
-                    switch (diagnostic.Severity)
-                    {
-                        case ItemDatabaseDiagnosticSeverity.Error:
-                            color = new Color(0.8f, 0.3f, 0.2f);
-                            break;
-                        case ItemDatabaseDiagnosticSeverity.Warning:
-                            color = new Color(0.8f, 0.55f, 0.2f);
-                            break;
-                        default:
-                            color = new Color(0.35f, 0.6f, 0.8f);
-                            break;
-                    }
-
-                    DrawBadge(diagnostic.Severity.ToString().ToUpperInvariant(), color);
-                    EditorGUILayout.LabelField(
-                        diagnostic.Code,
-                        EditorStyles.miniBoldLabel
-                    );
-                    GUILayout.FlexibleSpace();
-                    if (diagnostic.Context != null
-                        && GUILayout.Button("Ping", EditorStyles.miniButton, GUILayout.Width(44)))
+                    EditorGUILayout.LabelField(heading, EditorStyles.wordWrappedMiniLabel);
+                    if (diagnostic.Context != null && GUILayout.Button(ping, EditorStyles.miniButton))
                     {
                         Selection.activeObject = diagnostic.Context;
                         EditorGUIUtility.PingObject(diagnostic.Context);
                     }
                 }
-
-                EditorGUILayout.LabelField(
-                    diagnostic.Message,
-                    EditorStyles.wordWrappedLabel
-                );
+                EditorGUILayout.LabelField(diagnostic.Message, EditorStyles.wordWrappedLabel);
             }
         }
 
@@ -1278,8 +1363,8 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                     EditorStyles.boldLabel);
                 EditorGUILayout.Space();
 
-                int tagTypeCount = ScanTagTypes().Length;
-                int middlewareTypeCount = ScanMiddlewareTypes().Length;
+                int tagTypeCount = GetDashboardTagTypes().Length;
+                int middlewareTypeCount = GetDashboardMiddlewareTypes().Length;
 
                 DrawPreviewRow("Item Definitions",
                     $"{_config.ItemDefinitions?.Length ?? 0}");
@@ -1296,13 +1381,10 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                 );
 
                 EditorGUILayout.Space();
-                DrawPreviewRow("Status",
+                DrawPreviewRow(L10n.Tr("Runtime status"),
                     Application.isPlaying
                         ? ItemDatabase.State.ToString()
-                        : "Configured (enter Play Mode for runtime status)",
-                    CountBlockingErrors() == 0
-                        ? new Color(0.2f, 0.7f, 0.2f)
-                        : new Color(0.8f, 0.3f, 0.2f));
+                        : L10n.Tr("Not running — enter Play Mode to inspect memory"));
             }
 
             if (Application.isPlaying)
@@ -1317,6 +1399,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                     "Enter Play Mode to inspect the live in-memory database.",
                     MessageType.Info);
             }
+            DrawSavedDataDebugger();
         }
 
         /// <summary>
@@ -1333,18 +1416,9 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUILayout.LabelField("Live Database (Play Mode)",
-                        EditorStyles.boldLabel);
-
-                    GUILayout.FlexibleSpace();
-
-                    DrawBadge(enabled ? state.ToString().ToUpperInvariant() : "DISABLED",
-                        directorReady
-                            ? new Color(0.2f, 0.7f, 0.2f)
-                            : new Color(0.8f, 0.3f, 0.2f));
-                }
+                EditorGuiLayout.DrawSectionHeader(L10n.Tr("Live Database (Play Mode)"));
+                EditorGUILayout.LabelField(string.Format(L10n.Tr("Runtime state: {0}"),
+                    enabled ? state.ToString() : L10n.Tr("Disabled")), EditorStyles.wordWrappedLabel);
 
                 EditorGUILayout.Space();
 
@@ -1415,36 +1489,30 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
         {
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                using (new EditorGUILayout.HorizontalScope())
+                EditorGUILayout.LabelField(WrapIdentifier(item.itemId ?? string.Empty),
+                    EditorStyles.wordWrappedLabel);
+                string copyKey = L10n.Tr("Copy Key");
+                using (new ActionStripScope(FitsRow(225f, EditorStyles.miniButton, copyKey)))
                 {
-                    EditorGUILayout.LabelField(item.itemId, EditorStyles.boldLabel,
-                        GUILayout.Width(120));
-                    EditorGUILayout.LabelField(ShortKey(item.key), EditorStyles.miniLabel);
-                    GUILayout.FlexibleSpace();
+                    EditorGUILayout.LabelField(ShortKey(item.key), EditorStyles.wordWrappedMiniLabel);
 
                     if (GUILayout.Button(
-                            new GUIContent("Copy Key", "Copy the complete item key."),
-                            EditorStyles.miniButton,
-                            GUILayout.Width(62)))
+                            new GUIContent(copyKey, L10n.Tr("Copy the complete item key.")),
+                            EditorStyles.miniButton))
                     {
                         EditorGUIUtility.systemCopyBuffer = item.key;
                     }
 
-                    var stack = ItemDatabase.GetTag<StackableData>(item.key);
-                    var exp = ItemDatabase.GetTag<ExpirableData>(item.key);
-
-                    if (stack != null)
-                        DrawBadge($"x{stack.count}", new Color(0.7f, 0.55f, 0.2f));
-
-                    if (exp != null)
-                    {
-                        bool expired = exp.IsExpired;
-                        DrawBadge(expired ? "EXPIRED" : "expires",
-                            expired
-                                ? new Color(0.8f, 0.3f, 0.2f)
-                                : new Color(0.35f, 0.6f, 0.8f));
-                    }
                 }
+
+                var stack = ItemDatabase.GetTag<StackableData>(item.key);
+                var exp = ItemDatabase.GetTag<ExpirableData>(item.key);
+                if (stack != null)
+                    EditorGUILayout.LabelField(string.Format(L10n.Tr("Quantity: {0}"), stack.count),
+                        EditorStyles.wordWrappedMiniLabel);
+                if (exp != null)
+                    EditorGUILayout.LabelField(exp.IsExpired ? L10n.Tr("Expired") : L10n.Tr("Expires"),
+                        EditorStyles.wordWrappedMiniLabel);
 
                 if (!string.IsNullOrEmpty(item.customName))
                 {
@@ -1466,44 +1534,22 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         private void DrawPreviewRow(string label, string value)
         {
-            DrawPreviewRow(label, value, Color.white);
-        }
-
-        private void DrawPreviewRow(string label, string value, Color valueColor)
-        {
-            using (new EditorGUILayout.HorizontalScope())
+            bool inline = FitsRow(185f, EditorStyles.miniBoldLabel, label);
+            using (new ActionStripScope(inline))
             {
-                EditorGUILayout.LabelField(label, EditorStyles.label, GUILayout.Width(180));
-                var style = new GUIStyle(EditorStyles.label) { normal = { textColor = valueColor } };
-                EditorGUILayout.LabelField(value, style);
+                if (inline)
+                {
+                    float labelWidth = EditorStyles.miniBoldLabel.CalcSize(new GUIContent(label)).x;
+                    EditorGUILayout.LabelField(label, EditorStyles.miniBoldLabel, GUILayout.Width(labelWidth));
+                }
+                else EditorGUILayout.LabelField(label, EditorStyles.wordWrappedMiniLabel);
+                EditorGUILayout.LabelField(value, EditorStyles.wordWrappedLabel, GUILayout.ExpandWidth(true));
             }
         }
 
         #endregion
 
         #region Shared Editor Helpers
-
-        private void DrawBadge(string text, Color color)
-        {
-            var style = new GUIStyle(EditorStyles.miniButton)
-            {
-                normal = { textColor = Color.white },
-                alignment = TextAnchor.MiddleCenter,
-                fontSize = 9,
-                fontStyle = FontStyle.Bold
-            };
-            var prev = GUI.backgroundColor;
-            GUI.backgroundColor = color;
-            GUILayout.Label($" {text} ", style, GUILayout.Width(18 + text.Length * 6.5f));
-            GUI.backgroundColor = prev;
-        }
-
-        private bool DrawSmallDeleteButton()
-        {
-            var content = EditorGUIUtility.IconContent("TreeEditor.Trash");
-            content.tooltip = "Unlink this definition; retained sub-assets protect incoming references.";
-            return GUILayout.Button(content, EditorStyles.miniButton, GUILayout.Width(26));
-        }
 
         private void DrawInlineInspectorFor(ScriptableObject target)
         {
@@ -1512,22 +1558,18 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             int id = target.GetInstanceID();
             if (!_cachedEditors.TryGetValue(id, out var editor) || editor == null)
             {
+                // Creating the inspector runs OnEnable, which may resolve assets.
+                if (Event.current.type != EventType.Layout) return;
                 _cachedEditors[id] = UnityEditor.Editor.CreateEditor(target);
                 editor = _cachedEditors[id];
             }
 
             if (editor == null) return;
-            EditorGUI.BeginChangeCheck();
             using (new EditorGUI.DisabledScope(!CanEditConfiguration))
             {
                 editor.OnInspectorGUI();
             }
 
-            if (EditorGUI.EndChangeCheck())
-            {
-                ItemDefinitionTagUtils.MarkDirty(_config, target);
-                _diagnosticsDirty = true;
-            }
         }
 
         private bool IsFolded(Object target)
@@ -1568,7 +1610,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             }
 
             return _diagnostics.Any(diagnostic =>
-                IsDiagnosticForDefinition(diagnostic, def)
+                diagnostic.Context == def
                 && (diagnostic.Code.IndexOf(
                         search,
                         StringComparison.OrdinalIgnoreCase) >= 0
@@ -1590,19 +1632,26 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         #region Config Asset Management
 
-        private ItemDatabaseConfiguration LoadSettings()
+        private void ReadConfigurationSnapshot()
         {
-            _configurationConflictPaths = ItemDatabaseBuildValidator
-                .FindAlternativeConfigurationPaths();
-            var existing = AssetDatabase.LoadAssetAtPath<ItemDatabaseConfiguration>(ConfigAssetPath);
-            if (existing != null)
+            var conflicts = ItemDatabaseBuildValidator.FindAlternativeConfigurationPaths();
+            var configuration = AssetDatabase.LoadAssetAtPath<ItemDatabaseConfiguration>(ConfigAssetPath);
+            if (!ReferenceEquals(_config, configuration))
             {
-                ItemDatabaseConfiguration.SetCanonical(existing);
-                return existing;
+                DestroyInlineEditors();
+                _observedDirtyCounts.Clear();
             }
+            _configurationConflictPaths = conflicts;
+            _config = configuration;
+            _diagnosticsDirty = true;
+        }
 
-            ItemDatabaseConfiguration.SetCanonical(null);
-            return null;
+        private void ValidateFromDashboard()
+        {
+            // Force a fresh validator pass on the next Layout, even when the
+            // Validation tab is already selected.
+            ReadConfigurationSnapshot();
+            SelectTab(3, redraw: true);
         }
 
         private void DrawMissingConfiguration()
@@ -1641,8 +1690,6 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             );
             foreach (string path in candidatePaths)
             {
-                ItemDatabaseConfiguration candidate = AssetDatabase
-                    .LoadAssetAtPath<ItemDatabaseConfiguration>(path);
                 using (new EditorGUILayout.HorizontalScope(EditorStyles.helpBox))
                 {
                     EditorGUILayout.SelectableLabel(
@@ -1652,7 +1699,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                     );
                     if (GUILayout.Button("Ping", GUILayout.Width(48)))
                     {
-                        EditorGUIUtility.PingObject(candidate);
+                        PingConfigurationAtPath(path);
                     }
 
                     using (new EditorGUI.DisabledScope(!CanEditConfiguration))
@@ -1690,17 +1737,29 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                     );
                     if (GUILayout.Button("Ping", GUILayout.Width(48)))
                     {
-                        EditorGUIUtility.PingObject(
-                            AssetDatabase.LoadMainAssetAtPath(path)
-                        );
+                        PingConfigurationAtPath(path);
                     }
                 }
             }
         }
 
+        private static void PingConfigurationAtPath(string path)
+        {
+            var candidate = AssetDatabase.LoadMainAssetAtPath(path);
+            if (candidate != null) EditorGUIUtility.PingObject(candidate);
+        }
+
         #endregion
 
         #region Reflection Scans
+
+        // Availability scanning can resolve MonoScript assets. On repaint
+        // consume the cache populated by Layout rather than starting a scan.
+        private static Type[] GetDashboardTagTypes() =>
+            Event.current.type == EventType.Layout ? ScanTagTypes() : _cachedTagTypes ?? Array.Empty<Type>();
+
+        private static Type[] GetDashboardMiddlewareTypes() =>
+            Event.current.type == EventType.Layout ? ScanMiddlewareTypes() : _cachedMiddlewareTypes ?? Array.Empty<Type>();
 
         internal static Type[] ScanTagTypes()
         {
@@ -1755,12 +1814,18 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         private void HandleProjectStateChanged()
         {
+            _projectStateChanged = true;
+        }
+
+        private void RefreshProjectStateIfNeeded()
+        {
+            if (!_projectStateChanged) return;
             DestroyInlineEditors();
-            _config = LoadSettings();
-            _diagnosticsDirty = true;
+            ReadConfigurationSnapshot();
             _cachedTagTypes = null;
             _cachedMiddlewareTypes = null;
             MiddlewarePriorityCache.Clear();
+            _projectStateChanged = false;
         }
 
         private int CountDiagnostics(ItemDatabaseDiagnosticSeverity severity)
@@ -1776,24 +1841,18 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         private int CountDiagnosticsFor(ItemDefinition definition)
         {
-            return _diagnostics.Count(diagnostic =>
-                diagnostic.Severity != ItemDatabaseDiagnosticSeverity.Info
-                && IsDiagnosticForDefinition(diagnostic, definition));
+            return _issuesByContext.TryGetValue(definition, out int count) ? count : 0;
         }
 
-        private static bool IsDiagnosticForDefinition(
-            ItemDatabaseDiagnostic diagnostic,
-            ItemDefinition definition)
+        private bool HasRelatedObjectDiagnostics(ItemDefinition definition)
         {
-            if (diagnostic == null || definition == null) return false;
-            if (diagnostic.Context == definition
-                || diagnostic.Context == definition.Metadata)
-            {
-                return true;
-            }
-
-            return diagnostic.Context is TagDefinition tag
-                && definition.Tags.Contains(tag);
+            // Context is a Ping target, not an owner. In particular, a shared
+            // object's diagnostics may be emitted for another definition or a
+            // default template. Surface their existence but never count them
+            // as this row's issues without typed attribution from the validator.
+            ItemMetadata metadata = definition.Metadata;
+            return (metadata != null && _issuesByContext.ContainsKey(metadata))
+                || definition.Tags.Any(tag => tag != null && _issuesByContext.ContainsKey(tag));
         }
 
         private ItemDefinition[] SortDefinitions(ItemDefinition[] definitions)
@@ -1868,7 +1927,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
 
         private static string[] BuildOwnerFilterOptions()
         {
-            string[] owners = ScanTagTypes()
+            string[] owners = GetDashboardTagTypes()
                 .Select(ItemDatabase.GetTagOwner)
                 .Where(owner => !string.IsNullOrEmpty(owner))
                 .Distinct(StringComparer.Ordinal)
@@ -1942,7 +2001,7 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
             );
             ItemDatabaseConfiguration.SetCanonical(config);
             AssetDatabase.SaveAssetIfDirty(config);
-            _config = config;
+            ReadConfigurationSnapshot();
         }
 
         private void AdoptConfiguration(string sourcePath)
@@ -1977,8 +2036,12 @@ namespace Com.Scheherazade.Common.ItemDatabase.Editor
                 return;
             }
 
-            _config = LoadSettings();
-            if (_config != null) AssetDatabase.SaveAssetIfDirty(_config);
+            ReadConfigurationSnapshot();
+            if (_config != null)
+            {
+                ItemDatabaseConfiguration.SetCanonical(_config);
+                AssetDatabase.SaveAssetIfDirty(_config);
+            }
         }
 
         private static void EnsureAssetFolder(string folderPath)
