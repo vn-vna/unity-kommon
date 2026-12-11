@@ -51,6 +51,21 @@ namespace Com.Scheherazade.Common.ItemDatabase
             ValidateDefinitionSchema();
         }
 
+        internal ItemDatabaseKeyStatus ReadKeyStatus(string key, long expectedRevision)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return ItemDatabaseKeyStatus.Unknown;
+            lock (_stateLock)
+            {
+                if (_mutationVersion != expectedRevision) return ItemDatabaseKeyStatus.Unknown;
+                foreach (var entry in _quarantine)
+                {
+                    if (string.Equals(entry.item.key, key, StringComparison.Ordinal))
+                        return ItemDatabaseKeyStatus.Quarantined;
+                }
+                return _items.ContainsKey(key) ? ItemDatabaseKeyStatus.Occupied : ItemDatabaseKeyStatus.Missing;
+            }
+        }
+
         public InventoryItem? GetItem(string key)
         {
             if (string.IsNullOrEmpty(key)) return null;

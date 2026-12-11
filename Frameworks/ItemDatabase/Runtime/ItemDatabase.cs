@@ -7,6 +7,14 @@ using Com.Scheherazade.Common.Logging;
 
 namespace Com.Scheherazade.Common.ItemDatabase
 {
+    public enum ItemDatabaseKeyStatus
+    {
+        Unknown,
+        Missing,
+        Occupied,
+        Quarantined
+    }
+
     /// <summary>
     /// Public API for the Item Database framework.
     /// Queries expose committed state. Result-bearing writes report disabled,
@@ -72,6 +80,29 @@ namespace Com.Scheherazade.Common.ItemDatabase
         // ═══════════════════════════════════════════════════════
         // QUERY API (synchronous, lock-free)
         // ═══════════════════════════════════════════════════════
+
+        /// <summary>
+        /// Reads raw key occupancy at the expected ready store and committed revision.
+        /// Expired items still occupy their keys; quarantine takes precedence over live items.
+        /// </summary>
+        public static ItemDatabaseKeyStatus ReadKeyStatus(string key, ItemDatabaseWriteContext observation)
+        {
+            if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(observation.StoreId))
+                return ItemDatabaseKeyStatus.Unknown;
+            ItemDatabaseDirector director = ItemDatabaseDirector.Instance;
+            if (director == null || !director.IsReady) return ItemDatabaseKeyStatus.Unknown;
+            var engine = director.Engine;
+            var syncer = director.Syncer;
+            if (engine == null || syncer == null || syncer.StoreId != observation.StoreId
+                || syncer.CommittedRevision != observation.ExpectedRevision)
+                return ItemDatabaseKeyStatus.Unknown;
+
+            var status = engine.ReadKeyStatus(key, observation.ExpectedRevision);
+            return director == ItemDatabaseDirector.Instance && director.IsReady
+                && ReferenceEquals(engine, director.Engine) && ReferenceEquals(syncer, director.Syncer)
+                && syncer.StoreId == observation.StoreId && syncer.CommittedRevision == observation.ExpectedRevision
+                ? status : ItemDatabaseKeyStatus.Unknown;
+        }
 
         public static InventoryItem? GetItem(string key)
         {
@@ -195,6 +226,40 @@ namespace Com.Scheherazade.Common.ItemDatabase
             ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
             if (director == null) return CreateUnavailableResult();
             return await director.ExecuteExchangeAsync(request, context, ct);
+        }
+
+        /// <summary>
+        /// Replaces an exact stored tag and creates one new, explicitly keyed non-stackable item
+        /// in one durable commit. The new item must specify its creation timestamp.
+        /// Equal expected and replacement payloads leave the tag untouched.
+        /// Use the original context and inputs to resolve an uncertain outcome.
+        /// </summary>
+        public static async Task<ItemOperationResult> TrySetTagAndAddNewItemAsync(
+            string key, string expectedItemId, ITagData expectedTag, ITagData replacementTag,
+            AddItemRequest newItem, ItemDatabaseWriteContext context, CancellationToken ct = default)
+        {
+            CapturedTagData expected;
+            CapturedTagData replacement;
+            try
+            {
+                expected = ItemTagDataSerializer.Capture(expectedTag);
+                replacement = ItemTagDataSerializer.Capture(replacementTag);
+            }
+            catch (ItemDatabaseException exception)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidTagData, exception.Message);
+            }
+
+            if (expected.DataType != replacement.DataType)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidTagData,
+                    "Expected and replacement tags must have the same data type.");
+            }
+
+            ItemDatabaseDirector director = await GetReadyDirectorAsync(ct);
+            if (director == null) return CreateUnavailableResult();
+            return await director.TrySetTagAndAddNewItemAsync(key, expectedItemId, expected,
+                replacement, newItem, context, ct);
         }
 
         public static async Task<ItemOperationResult> AddItemAsync(

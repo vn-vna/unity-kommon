@@ -72,6 +72,89 @@ namespace Com.Scheherazade.Common.ItemDatabase
             NotifyMutation(_mutationVersion);
         }
 
+        internal ItemOperationResult CheckExpectedTag(string key, string expectedItemId,
+            CapturedTagData expected, bool validateWholeItem = false)
+        {
+            lock (_stateLock)
+            {
+                ItemOperationResult validation = ValidateTagMutationLocked(key, expected.TagDefinitionType, expected);
+                if (validation != null) return validation;
+                if (!string.Equals(_items[key].itemId, expectedItemId, StringComparison.Ordinal)
+                    || !_tags[key].TryGetValue(expected.TagDefinitionType, out string json)
+                    || !string.Equals(json, expected.Json, StringComparison.Ordinal))
+                {
+                    return ItemOperationResult.Rejected(ItemDatabaseErrorCode.RevisionConflict,
+                        "The target item ID or stored tag does not match the expected value.", _mutationVersion);
+                }
+
+                if (validateWholeItem)
+                {
+                    Dictionary<Type, string> tags = _tags[key];
+                    ItemDefinition definition = GetDefinitionLocked(_items[key].itemId);
+                    if (FindTagDefinition<StackableTag>(definition) != null && !tags.ContainsKey(typeof(StackableTag)))
+                    {
+                        return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidTagData,
+                            "The target definition now requires stack data.", _mutationVersion);
+                    }
+
+                    foreach (KeyValuePair<Type, string> tag in tags)
+                    {
+                        Type dataType = TagDataRegistry.GetDataType(tag.Key);
+                        if (dataType == null)
+                        {
+                            return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidTagData,
+                                "A stored target tag no longer has a payload mapping.", _mutationVersion);
+                        }
+
+                        validation = ValidateTagMutationLocked(key, tag.Key,
+                            new CapturedTagData(tag.Key, dataType, tag.Value));
+                        if (validation != null) return validation;
+                    }
+                }
+
+                return ItemOperationResult.NoChange(_mutationVersion);
+            }
+        }
+
+        internal ItemOperationResult CheckNewItemRequest(AddItemRequest request)
+        {
+            if (request == null || !request.HasExplicitKey)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidItemKey,
+                    "A new item with an explicit key is required.", _mutationVersion);
+            }
+
+            if (!request.HasExplicitCreatedAt)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidOperationContext,
+                    "The new item must specify its creation timestamp.", _mutationVersion);
+            }
+
+            if (request.Quantity != 1)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidQuantity,
+                    "The new item must have quantity one.", _mutationVersion);
+            }
+
+            foreach (QuarantinedInventoryItem entry in _quarantine)
+            {
+                if (string.Equals(entry.item.key, request.RequestedKey, StringComparison.Ordinal))
+                {
+                    return ItemOperationResult.Rejected(ItemDatabaseErrorCode.DuplicateItemKey,
+                        "The new item key is reserved by a quarantined item.", _mutationVersion);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.ItemId)
+                && FindTagDefinition<StackableTag>(GetDefinitionLocked(request.ItemId)) != null)
+            {
+                return ItemOperationResult.Rejected(ItemDatabaseErrorCode.ImmutableStackIdentity,
+                    "The new item must not be stackable.", _mutationVersion);
+            }
+
+            return ItemOperationResult.NoChange(_mutationVersion);
+        }
+
         internal ItemOperationResult ApplyConsume(string itemId, int quantity)
         {
             if (string.IsNullOrWhiteSpace(itemId) || !_definitions.ContainsKey(itemId))

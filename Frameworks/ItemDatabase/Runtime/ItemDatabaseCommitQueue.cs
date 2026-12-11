@@ -154,6 +154,111 @@ namespace Com.Scheherazade.Common.ItemDatabase
         }
     }
 
+    internal sealed class SetTagAndAddNewItemOperation : CommitOperation
+    {
+        private readonly string _key;
+        private readonly string _expectedItemId;
+        private readonly CapturedTagData _expected;
+        private readonly CapturedTagData _replacement;
+        private readonly AddItemRequest _newItem;
+        private readonly InventoryMiddlewarePipeline _pipeline;
+        private bool _tagChanged;
+
+        internal SetTagAndAddNewItemOperation(string key, string expectedItemId, CapturedTagData expected,
+            CapturedTagData replacement, AddItemRequest newItem, InventoryMiddlewarePipeline pipeline,
+            CancellationToken ct, ItemDatabaseWriteContext context) : base(ct, context)
+        {
+            _key = key;
+            _expectedItemId = expectedItemId;
+            _expected = expected;
+            _replacement = replacement;
+            _newItem = newItem;
+            _pipeline = pipeline;
+        }
+
+        protected override void Describe(BinaryWriter writer)
+        {
+            Text(writer, _key);
+            Text(writer, _expectedItemId);
+            Text(writer, _expected.TagDefinitionType.AssemblyQualifiedName);
+            Text(writer, _expected.DataType.AssemblyQualifiedName);
+            Text(writer, _expected.Json);
+            Text(writer, _replacement.DataType.AssemblyQualifiedName);
+            Text(writer, _replacement.Json);
+            AddDescription(writer, _newItem);
+        }
+
+        internal override ItemOperationResult Prepare(ItemDatabaseEngine candidate)
+        {
+            ItemOperationResult check = candidate.CheckExpectedTag(_key, _expectedItemId, _expected);
+            if (!check.Succeeded) return check;
+
+            // No actual edit: don't run tag middleware or rewrite matching stored JSON.
+            ITagData data = null;
+            if (!string.Equals(_expected.Json, _replacement.Json, StringComparison.Ordinal))
+            {
+                data = ItemTagDataSerializer.Deserialize(_replacement.Json, _replacement.DataType);
+                _pipeline?.BeforeSetTag(_key, _replacement.TagDefinitionType, data);
+            }
+            if (_newItem != null) _pipeline?.BeforeAdd(_newItem.CreateInventoryItem(_newItem.RequestedKey));
+
+            if (data != null)
+            {
+                CapturedTagData prepared = ItemTagDataSerializer.Capture(data);
+                if (prepared.DataType != _replacement.DataType
+                    || prepared.TagDefinitionType != _replacement.TagDefinitionType
+                    || !string.Equals(prepared.Json, _replacement.Json, StringComparison.Ordinal))
+                {
+                    return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InvalidTagData,
+                        "Tag middleware changed the requested replacement.", candidate.MutationVersion);
+                }
+            }
+
+            // Before hooks may change shared definitions, even for a same-tag award.
+            // Rejection discards the candidate, not side effects outside it.
+            check = candidate.CheckExpectedTag(_key, _expectedItemId, _expected, validateWholeItem: true);
+            if (!check.Succeeded) return check;
+            check = candidate.CheckNewItemRequest(_newItem);
+            if (!check.Succeeded) return check;
+
+            if (data != null)
+            {
+                ItemOperationResult tag = candidate.ApplySetTag(_key, _replacement.TagDefinitionType, _replacement);
+                if (!tag.Succeeded) return tag;
+                _tagChanged = tag.Status == ItemOperationStatus.Succeeded;
+            }
+
+            ItemOperationResult add = candidate.ApplyAdd(_newItem);
+            if (!add.Succeeded) return add;
+            if (add.Deltas.Count == 1)
+            {
+                ItemStackDelta delta = add.Deltas[0];
+                if (delta.WasCreated && delta.PreviousQuantity == 0 && delta.CurrentQuantity == 1
+                    && string.Equals(delta.Key, _newItem.RequestedKey, StringComparison.Ordinal)) return add;
+            }
+
+            return ItemOperationResult.Rejected(ItemDatabaseErrorCode.InternalFailure,
+                "Add did not create exactly one item at the requested key.", candidate.MutationVersion);
+        }
+
+        internal override void AfterCommit(ItemDatabaseEngine engine, ItemOperationResult result)
+        {
+            try
+            {
+                if (_tagChanged)
+                {
+                    _pipeline?.AfterSetTag(_key, _replacement.TagDefinitionType,
+                        ItemTagDataSerializer.Deserialize(_replacement.Json, _replacement.DataType));
+                }
+            }
+            finally
+            {
+                InventoryItem? item = engine.GetItem(_newItem.RequestedKey);
+                if (item.HasValue) _pipeline?.AfterAdd(item.Value);
+            }
+        }
+    }
+
     internal sealed class RemoveTagOperation : CommitOperation
     {
         private readonly string _key;
