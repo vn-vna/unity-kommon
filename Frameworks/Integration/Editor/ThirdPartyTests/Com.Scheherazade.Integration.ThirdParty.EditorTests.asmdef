@@ -1,0 +1,18 @@
+{
+  "name": "Com.Scheherazade.Integration.ThirdParty.EditorTests",
+  "rootNamespace": "Com.Scheherazade.Common.Integration.Editor.Tests",
+  "references": ["Com.Scheherazade.Common"],
+  "includePlatforms": ["Editor"],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+  "versionDefines": [
+    { "name": "com.google.firebase.analytics", "expression": "0", "define": "FIREBASE_ANALYTICS" },
+    { "name": "com.google.firebase.remote-config", "expression": "0", "define": "FIREBASE_REMOTE" }
+  ],
+  "noEngineReferences": false,
+  "optionalUnityReferences": ["TestAssemblies"]
+}

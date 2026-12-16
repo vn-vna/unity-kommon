@@ -268,11 +268,138 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem.Editor.Tests
             Assert.That(view.LastDrawCalls, Is.EqualTo((count + 510) / 511));
             Assert.That(view.StagingPayloadBytes, Is.EqualTo(511L * 80));
             Assert.That(modifier.Items.Count, Is.EqualTo(count));
+            int retainedCount = count == 0 ? 0 : (count - 1) % 511 + 1;
             for (int index = 0; index < count; index++)
             {
                 AssertItem(modifier.Items[index], frame[index]);
                 AssertPose(modifier.BasePoses[index], view.GetVisualPose(frame[index]));
+                Assert.That(view.TryGetSubmittedMatrix(index, out _), Is.EqualTo(index >= count - retainedCount));
             }
+        }
+
+        [Test]
+        public void OwnedSubsetPreservesSourcePayloadsAcrossFullSparseAndEmptySubmissions()
+        {
+            const int total = 520;
+            var indices = new int[total];
+            for (int index = 0; index < total; index++)
+            {
+                Insert(index + 1, index % 2 == 0 ? 0 : 5000, 0.1 + index * 0.02);
+                indices[index] = index;
+            }
+            _world.Publish();
+            ConveyorTransportFrame frame = _runtime.Frame.OwnedSnapshot();
+            _world.Publish(); // Exercise an owned frame after the original borrow expires.
+            using var view = CreateView();
+            Assert.That(Field<int[]>(view, "_submittedSourceIndices"), Is.Empty);
+            view.RenderSubset(frame, indices, 0, null);
+            Assert.That(Field<int[]>(view, "_submittedSourceIndices"), Is.Empty);
+            var modifier = new RecordingModifier
+            {
+                Modify = true, Offset = new Vector3(0.3f, 0.4f, -0.2f), Rotation = Quaternion.Euler(10, 20, 30)
+            };
+
+            view.Render(frame, modifier);
+            long baselineBytes = view.StagingPayloadBytes;
+            Assert.That(baselineBytes, Is.EqualTo(511L * 80));
+            Assert.That(Field<int[]>(view, "_submittedSourceIndices"), Is.Empty);
+            var baselineMatrices = (Matrix4x4[])Field<Matrix4x4[]>(view, "_matrices").Clone();
+            var baselineColors = (Vector4[])Field<Vector4[]>(view, "_colors").Clone();
+            modifier.Items.Clear();
+            modifier.BasePoses.Clear();
+            view.RenderSubset(frame, indices, total, modifier);
+            Assert.That(view.LastDrawCalls, Is.EqualTo(2));
+            int[] mapping = Field<int[]>(view, "_submittedSourceIndices");
+            Assert.That(mapping.Length, Is.GreaterThanOrEqualTo(total - 511).And.LessThan(511));
+            Assert.That(view.StagingPayloadBytes, Is.EqualTo(baselineBytes + mapping.LongLength * sizeof(int)));
+            AssertStaging(view, baselineMatrices, baselineColors);
+            Assert.That(modifier.Items.Count, Is.EqualTo(total));
+            for (int index = 0; index < total; index++) AssertItem(modifier.Items[index], frame[index]);
+            Assert.That(view.TryGetSubmittedMatrix(510, out _), Is.False, "Only the final batch is retained.");
+            Assert.That(view.TryGetSubmittedMatrix(511, out _), Is.True);
+
+            modifier.Items.Clear();
+            modifier.BasePoses.Clear();
+            indices[0] = 7;
+            indices[1] = 512;
+            indices[2] = 519;
+            view.RenderSubset(frame, indices, 3, modifier);
+            Assert.That(view.LastDrawCalls, Is.EqualTo(1));
+            Assert.That(Field<int[]>(view, "_submittedSourceIndices"), Is.SameAs(mapping));
+            Assert.That(modifier.Items.Count, Is.EqualTo(3));
+            Assert.That(view.TryGetSubmittedMatrix(511, out _), Is.False);
+            int first = indices[0];
+            indices[0] = -1; // Reusing caller storage must not invalidate submission readback.
+            for (int ordinal = 0; ordinal < 3; ordinal++)
+            {
+                int source = ordinal == 0 ? first : indices[ordinal];
+                ConveyorFrameItem item = frame[source];
+                Pose original = OriginalVisualPose(item, out Vector3 scale);
+                AssertItem(modifier.Items[ordinal], item);
+                AssertPose(modifier.BasePoses[ordinal], original);
+                Assert.That(view.TryGetSubmittedMatrix(source, out Matrix4x4 matrix), Is.True);
+                AssertMatrix(matrix, Matrix4x4.TRS(original.position + modifier.Offset, original.rotation * modifier.Rotation, scale));
+                Assert.That(Field<Vector4[]>(view, "_colors")[ordinal],
+                    Is.EqualTo((Vector4)(item.Payload.ProfileId == 0 ? DenseColor : SparseColor)));
+            }
+
+            view.RenderSubset(frame, null, 0, modifier);
+            Assert.That(view.LastDrawCalls, Is.Zero);
+            Assert.That(view.TryGetSubmittedMatrix(first, out _), Is.False);
+            Assert.That(view.TryGetSubmittedMatrix(519, out _), Is.False);
+            Assert.That(modifier.Items.Count, Is.EqualTo(3));
+            Assert.That(view.StagingPayloadBytes, Is.EqualTo(baselineBytes + mapping.LongLength * sizeof(int)));
+        }
+
+        [Test]
+        public void OwnedSparseSubsetUsesProceduralPathAndDoesNotReuseStaleSubmission()
+        {
+            if (!PaletteInstancedPayloadView.SupportsProceduralInstancing)
+                Assert.Ignore("Procedural instancing is unavailable.");
+            Shader shader = AssetDatabase.LoadAssetAtPath<Shader>("Assets/__Project/Shaders/SandConveyor/SandGrain.shader");
+            if (shader == null) Assert.Ignore("The game grain shader is not installed in this project.");
+            for (int index = 0; index < 520; index++)
+                Insert(index + 1, index % 2 == 0 ? 0 : 5000, 0.1 + index * 0.02);
+            _world.Publish();
+            ConveyorTransportFrame frame = _runtime.Frame.OwnedSnapshot();
+            UnityEngine.Object.DestroyImmediate(_material);
+            _material = new Material(shader);
+            using var view = CreateView();
+            Assert.That(view.UsesProceduralInstancing, Is.True);
+            var indices = new[] { 512, 519 };
+            var modifier = new RecordingModifier { Modify = true, Offset = Vector3.up };
+
+            view.RenderSubset(frame, indices, indices.Length, modifier);
+            Assert.That(Field<bool>(view, "_submittedProcedural"), Is.True);
+            Assert.That(view.LastDrawCalls, Is.EqualTo(1));
+            Assert.That(modifier.Items.Count, Is.EqualTo(indices.Length));
+            Array staged = Field<Array>(view, "_instances");
+            Assert.That(view.StagingPayloadBytes, Is.EqualTo(511L * 80 + staged.LongLength * 64
+                + Field<int[]>(view, "_submittedSourceIndices").LongLength * sizeof(int)));
+            for (int ordinal = 0; ordinal < indices.Length; ordinal++)
+            {
+                int source = indices[ordinal];
+                ConveyorFrameItem item = frame[source];
+                Pose pose = OriginalVisualPose(item, out Vector3 scale);
+                AssertItem(modifier.Items[ordinal], item);
+                Assert.That(view.TryGetSubmittedMatrix(source, out Matrix4x4 matrix), Is.True);
+                Matrix4x4 expected = Matrix4x4.TRS(pose.position + Vector3.up, pose.rotation, scale);
+                for (int component = 0; component < 16; component++)
+                    Assert.That(matrix[component], Is.EqualTo(expected[component]).Within(0.00001f));
+                object instance = staged.GetValue(ordinal);
+                Assert.That(instance.GetType().GetField("Color").GetValue(instance),
+                    Is.EqualTo((Vector4)(item.Payload.ProfileId == 0 ? DenseColor : SparseColor)));
+            }
+            Assert.That(view.TryGetSubmittedMatrix(511, out _), Is.False);
+            view.RenderSubset(frame, indices, 0, modifier);
+            Assert.That(view.LastDrawCalls, Is.Zero);
+            Assert.That(view.TryGetSubmittedMatrix(512, out _), Is.False);
+
+            view.RenderSubset(frame, indices, 1, modifier);
+            Assert.That(Field<bool>(view, "_submittedProcedural"), Is.False,
+                "An empty subset must not permit overwriting the texture from a previous draw in this frame.");
+            Assert.That(view.TryGetSubmittedMatrix(512, out _), Is.True);
+            Assert.That(view.TryGetSubmittedMatrix(519, out _), Is.False);
         }
 
         [Test]

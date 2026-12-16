@@ -296,7 +296,15 @@ namespace Com.Scheherazade.Common.Integration.InAppPurchase.Validation.Editor.Te
             );
 
             Assert.That(outcome, Is.EqualTo(InAppPurchaseVerificationOutcome.Rejected));
-            StringAssert.Contains("tangle", reason.ToLowerInvariant());
+            // Version defines belong to the validator's assembly, not this test assembly.
+            var validatorAssembly = typeof(GooglePlayTangleReceiptValidationStepBase).Assembly.GetName().Name;
+            var defines = UnityEditor.Compilation.CompilationPipeline
+                .GetAssemblies(UnityEditor.Compilation.AssembliesType.Editor)
+                .Single(assembly => assembly.name == validatorAssembly).defines;
+            var purchasingCompiled = defines.Contains("UNITY_PURCHASING") && !defines.Contains("PLA_CREATIVE_BUILD");
+            StringAssert.Contains(purchasingCompiled
+                ? "Google Play tangle data is missing."
+                : "Unity IAP purchasing support is not compiled.", reason);
         }
 
         [TestCase(InAppPurchaseReceiptValidationOutcome.Retry, InAppPurchaseVerificationOutcome.Retry)]

@@ -1,0 +1,9 @@
+{
+  "name": "Com.Scheherazade.Integration.ThirdParty.PlayModeTests",
+  "references": ["Com.Scheherazade.Common"],
+  "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+  "overrideReferences": true,
+  "precompiledReferences": ["nunit.framework.dll"],
+  "optionalUnityReferences": ["TestAssemblies"],
+  "autoReferenced": false
+}

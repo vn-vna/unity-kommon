@@ -49,6 +49,11 @@
             "define": "UNITY_ADDRESSABLES"
         },
         {
+            "name": "com.google.firebase.app",
+            "expression": "0",
+            "define": "FIREBASE_APP"
+        },
+        {
             "name": "com.google.firebase.analytics",
             "expression": "0",
             "define": "FIREBASE_ANALYTICS"

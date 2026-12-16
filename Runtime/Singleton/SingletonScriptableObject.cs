@@ -33,6 +33,9 @@ namespace Com.Scheherazade.Common.Singleton
         private static T _instance;
         private static SingletonScriptableConfigAttribute _cachedConfig;
 
+        /// <summary>The assigned instance, without loading or creating a fallback.</summary>
+        protected static T CachedInstance => _instance;
+
         private static SingletonScriptableConfigAttribute Config
         {
             get

@@ -1,4 +1,4 @@
-#if FIREBASE_ANALYTICS && !CREATIVE_WEBGL && !PLA_CREATIVE_BUILD
+#if FIREBASE_ANALYTICS && !CREATIVE_WEBGL && !PLA_CREATIVE_BUILD && (UNITY_EDITOR || (!CREATIVE_SIMULATOR_BUILD && !CREATIVE_CORE_GAME))
 
 using System;
 using System.Collections;
@@ -38,9 +38,18 @@ namespace Com.Scheherazade.Common.Integration.Tracking
         ScriptableObject,
         ITrackingProvider
     {
-        public bool IsInitialized { get; private set; }
-        public ITrackingManager TrackingManager { get; set; }
-        public bool IsTrackingEnabled { get; private set; }
+        public bool IsInitialized => IsReady(_request);
+        public ITrackingManager TrackingManager
+        {
+            get => _trackingManager;
+            set
+            {
+                if (ReferenceEquals(_trackingManager, value)) return;
+                CleanUp();
+                _trackingManager = value;
+            }
+        }
+        public bool IsTrackingEnabled => IsInitialized;
         public TrackingProviderFeatures Features => TrackingProviderFeatures.AllFeatures;
         public TrackingProviderFeatures EnabledFeatures => enabledFeatures;
         public int Priority => 0;
@@ -73,61 +82,135 @@ namespace Com.Scheherazade.Common.Integration.Tracking
         [SerializeField]
         private float retryDelay = 1.0f;
 
-        private int _initializationAttempts = 0;
-        private WaitForSeconds _waitForRetry;
+        private ITrackingManager _trackingManager;
+        private StartupRequest _request;
+
+        private sealed class StartupRequest
+        {
+            internal FirebaseProviderSession Session;
+            internal FirebaseTrackingConsent Consent;
+            internal Action<TrackingActionInfo> EventSink;
+            internal bool AnalyticsReady;
+        }
 
         public ProviderIdentity ProviderIdentity => (ProviderIdentity)(1 << providerMaskNumber);
 
 
         public void Initialize()
         {
-            IsInitialized = false;
-            IsTrackingEnabled = false;
-            _waitForRetry = new WaitForSeconds(retryDelay);
-            _initializationAttempts = 0;
-            Dispatcher.DispatchCoroutine(InitializeInternal());
+            var startup = BeginInitialization(
+                FirebaseProviderSession.Capture,
+                () => Firebase.Analytics.FirebaseAnalytics.GetSessionIdAsync()
+            );
+            if (startup != null) Dispatcher.DispatchCoroutine(startup);
         }
 
-        public void CleanUp()
-        {
-            IsInitialized = false;
-            IsTrackingEnabled = false;
-            _initializationAttempts = 0;
-        }
+        public void CleanUp() => _request = null;
 
-        private IEnumerator InitializeInternal()
+        private void OnDisable() => CleanUp();
+
+        // Capture ownership and consent at admission, before the coroutine runs.
+        internal IEnumerator BeginInitialization(
+            Func<FirebaseProviderSession> captureSession,
+            Func<Task> getAnalyticsSession,
+            Action<TrackingActionInfo> eventSink = null
+        )
         {
-            if (_initializationAttempts++ > retryAttempt)
+            CleanUp();
+            if (TrackingManager?.AllowTracking != true) return null;
+            var consent = FirebaseTrackingConsent.Capture(TrackingManager);
+            if (!consent.CanAuthorizeCurrent(TrackingManager)) return null;
+            FirebaseProviderSession session;
+            try
             {
-                QuickLog.Error<FirebaseTrackingProvider>(
-                    "Firebase SDK initialization failed after multiple attempts."
+                session = captureSession();
+            }
+            catch (InvalidOperationException ex)
+            {
+                QuickLog.Warning<FirebaseTrackingProvider>(
+                    "Firebase Tracking startup unavailable: {0}", ex.Message
+                );
+                return null;
+            }
+
+            _request = new StartupRequest
+            {
+                Session = session,
+                Consent = consent,
+                EventSink = eventSink
+            };
+            return InitializeInternal(_request, getAnalyticsSession);
+        }
+
+        private bool IsCurrent(StartupRequest request) =>
+            request != null &&
+            ReferenceEquals(request, _request) &&
+            request.Session.IsCurrent &&
+            (request.Consent.HasHistory
+                ? request.Consent.IsCurrent(TrackingManager)
+                : request.Consent.CanAuthorizeCurrent(TrackingManager));
+
+        private bool IsReady(StartupRequest request) =>
+            request?.AnalyticsReady == true && IsCurrent(request);
+
+        private IEnumerator InitializeInternal(StartupRequest request, Func<Task> getAnalyticsSession)
+        {
+            if (!IsCurrent(request)) yield break;
+            var core = StartTask(request.Session.EnsureAsync);
+            while (IsCurrent(request) && core != null && !core.IsCompleted) yield return null;
+            if (!IsCurrent(request)) yield break;
+            if (core?.IsCompletedSuccessfully != true)
+            {
+                QuickLog.Warning<FirebaseTrackingProvider>(
+                    "Firebase Tracking startup stopped because Firebase Core did not become ready."
                 );
                 yield break;
             }
 
-            QuickLog.Info<FirebaseTrackingProvider>(
-                "Start Initializing Firebase SDK"
-            );
+            // Core owns its retry budget. Only Analytics session failures use these retries.
+            for (int attempt = 0; attempt <= retryAttempt && IsCurrent(request); attempt++)
+            {
+                var task = StartTask(getAnalyticsSession);
+                float countdown = initializationTimeout;
+                while (IsCurrent(request) && task != null && !task.IsCompleted && countdown >= 0)
+                {
+                    countdown -= Time.unscaledDeltaTime;
+                    yield return null;
+                }
 
-            bool succeed = false;
-            float initCountdown = initializationTimeout;
+                if (!IsCurrent(request)) yield break;
+                if (task?.IsCompletedSuccessfully == true)
+                {
+                    request.AnalyticsReady = true;
+                    QuickLog.Info<FirebaseTrackingProvider>("Firebase Tracking initialized successfully.");
+                    yield break;
+                }
 
+                if (attempt == retryAttempt) break;
+                QuickLog.Warning<FirebaseTrackingProvider>(
+                    "Firebase Analytics session failed or timed out. Retrying..."
+                );
+                yield return new WaitForSeconds(retryDelay);
+            }
+
+            if (IsCurrent(request))
+                QuickLog.Error<FirebaseTrackingProvider>(
+                    "Firebase Analytics initialization failed after multiple attempts."
+                );
+        }
+
+        private static Task StartTask(Func<Task> start)
+        {
             try
             {
-                Firebase.Analytics.FirebaseAnalytics
-                    .GetSessionIdAsync()
-                    .ContinueTaskOnMainThread(task =>
-                    {
-                        succeed = task.IsCompletedSuccessfully;
-                        if (succeed)
-                        {
-                            IsInitialized = true;
-                            IsTrackingEnabled = true;
-                            QuickLog.Info<FirebaseTrackingProvider>(
-                                "Firebase Tracking initialized successfully."
-                            );
-                        }
-                    });
+                Task task = start();
+                // Observe late faults without letting continuations mutate provider state.
+                _ = task.ContinueWith(faulted =>
+                {
+                    _ = faulted.Exception;
+                }, default, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                return task;
             }
             catch (Exception ex)
             {
@@ -135,31 +218,20 @@ namespace Com.Scheherazade.Common.Integration.Tracking
                     "Firebase SDK initialization error: {0}",
                     ex.Message
                 );
-            }
-
-            while (initCountdown >= 0 && !succeed)
-            {
-                initCountdown -= Time.unscaledDeltaTime;
-                yield return null;
-            }
-
-            if (!succeed)
-            {
-                QuickLog.Warning<FirebaseTrackingProvider>(
-                    "Firebase SDK initialization timed out. Retrying..."
-                );
-                yield return _waitForRetry;
-                Dispatcher.DispatchCoroutine(InitializeInternal());
+                return null;
             }
         }
 
         public void TrackScreen(string screenId)
         {
+            var request = _request;
+            if (!IsReady(request)) return;
+
             QuickLog.Debug<FirebaseTrackingProvider>(
                 "Start pushing screen event: {0}", screenId
             );
 
-            TrackAction(new TrackingActionInfo
+            SendAction(request, new TrackingActionInfo
             {
                 ActionId = Firebase.Analytics.FirebaseAnalytics.EventScreenView,
                 Parameters = new Dictionary<string, object>
@@ -173,8 +245,17 @@ namespace Com.Scheherazade.Common.Integration.Tracking
             );
         }
 
-        public void TrackAction(TrackingActionInfo info)
+        public void TrackAction(TrackingActionInfo info) => SendAction(_request, info);
+
+        private void SendAction(StartupRequest request, TrackingActionInfo info)
         {
+            if (!IsReady(request)) return;
+            if (request.EventSink != null)
+            {
+                request.EventSink(info);
+                return;
+            }
+
             QuickLog.Debug<FirebaseTrackingProvider>(
                 "Start pushing action event: {0}", info.ActionId
             );
@@ -184,6 +265,7 @@ namespace Com.Scheherazade.Common.Integration.Tracking
 
             try
             {
+                if (!IsReady(request)) return;
                 Firebase.Analytics.FirebaseAnalytics.LogEvent(info.ActionId, parameters.ToArray());
             }
             catch (Exception ex)
@@ -248,6 +330,9 @@ namespace Com.Scheherazade.Common.Integration.Tracking
 
         public void TrackAdRevenue(AdTrackingInfo info)
         {
+            var request = _request;
+            if (!IsReady(request)) return;
+
             QuickLog.Debug<FirebaseTrackingProvider>(
                 "Start pushing ad revenue event: {0} ({1} {2})",
                 info.NetworkName, info.Revenue, info.RevenueUnit
@@ -272,7 +357,7 @@ namespace Com.Scheherazade.Common.Integration.Tracking
                     continue;
                 }
 
-                TrackAction(new TrackingActionInfo
+                SendAction(request, new TrackingActionInfo
                 {
                     ActionId = conf.eventName,
                     Parameters = parameters
@@ -286,6 +371,9 @@ namespace Com.Scheherazade.Common.Integration.Tracking
 
         public void TrackPurchaseRevenue(PurchaseTrackingInfo info)
         {
+            var request = _request;
+            if (!IsReady(request)) return;
+
             QuickLog.Debug<FirebaseTrackingProvider>(
                 "Start pushing purchase revenue event: {0} ({1} {2})",
                 info.ProductId, info.Price, info.Currency
@@ -312,7 +400,7 @@ namespace Com.Scheherazade.Common.Integration.Tracking
                     continue;
                 }
 
-                TrackAction(new TrackingActionInfo
+                SendAction(request, new TrackingActionInfo
                 {
                     ActionId = conf.eventName,
                     Parameters = parameters

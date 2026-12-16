@@ -2,7 +2,7 @@ using System;
 
 namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
 {
-    /// <summary>Borrowed until the next publication/disposal. Use CopyTo for an owned snapshot.</summary>
+    /// <summary>Borrowed until the next publication/disposal unless created by <see cref="OwnedSnapshot"/>.</summary>
     public readonly struct ConveyorTransportFrame
     {
         private readonly ConveyorFrameBuffer _owner;
@@ -31,6 +31,15 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             if (destination == null) throw new ArgumentNullException(nameof(destination));
             if (offset < 0 || destination.Length - offset < _owner.Count) throw new ArgumentOutOfRangeException(nameof(offset));
             Array.Copy(_owner.Items, 0, destination, offset, _owner.Count);
+        }
+
+        /// <summary>Copies the current publication into a frame independent of the conveyor lifetime.</summary>
+        public ConveyorTransportFrame OwnedSnapshot()
+        {
+            int count = Count;
+            var snapshot = new ConveyorFrameBuffer(count) { Count = count, Version = _version };
+            CopyTo(snapshot.Items);
+            return new ConveyorTransportFrame(snapshot);
         }
 
         /// <summary>Validated backing store for same-assembly bulk readers; valid until the next publication.</summary>

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Threading;
 using Com.Scheherazade.Common.Logging;
 using Com.Scheherazade.Common.Singleton;
 using Com.Scheherazade.Common.Threading;
@@ -14,13 +15,43 @@ namespace Com.Scheherazade.Common.Integration.Tracking
     public abstract class TrackingManagerBase<T> :
         SingletonScriptableObject<T>,
         ITrackingManager,
+        IFirebaseTrackingConsentSource,
+        IFirebaseTrackingConsentInvalidation,
         ITickableModule,
         IIntegrationModule
         where T : ScriptableObject
     {
         #region Interfaces & Properties
         public string DeviceTrackingIdentifier { get; set; }
-        public bool AllowTracking { get; set; }
+        public bool AllowTracking
+        {
+            get => _allowTracking;
+            set
+            {
+                if (_allowTracking == value) return;
+                _allowTracking = value;
+                InvalidateFirebaseConsent();
+            }
+        }
+        long IFirebaseTrackingConsentSource.ConsentEpoch => _firebaseConsentEpoch;
+        bool IFirebaseTrackingConsentSource.IsConsentSourceActive => _firebaseConsentSourceActive;
+        void IFirebaseTrackingConsentSource.InvalidateConsentSnapshots() => InvalidateFirebaseConsent();
+        CancellationToken IFirebaseTrackingConsentInvalidation.ConsentInvalidation =>
+            (_firebaseConsentInvalidation ??= new CancellationTokenSource()).Token;
+
+        private bool _allowTracking;
+        private long _firebaseConsentEpoch;
+        private bool _firebaseConsentSourceActive;
+        private CancellationTokenSource _firebaseConsentInvalidation;
+
+        private void InvalidateFirebaseConsent()
+        {
+            ++_firebaseConsentEpoch;
+            var previous = _firebaseConsentInvalidation;
+            _firebaseConsentInvalidation = null;
+            previous?.Cancel();
+            previous?.Dispose();
+        }
         public TrackingManagerStatus Status { get; private set; }
         public List<ITrackingProvider> Providers => _providers;
         public HashSet<string> FilteredTrackingIds => _filteredTrackingIds;
@@ -90,11 +121,27 @@ namespace Com.Scheherazade.Common.Integration.Tracking
             _providers ??= new List<ITrackingProvider>();
             _pendingEvents ??= new Queue<TrackingEventData>();
             _providerPendingBuffers ??= new Dictionary<ITrackingProvider, Queue<TrackingEventData>>();
+            if (Integration.TrackingManager is IFirebaseTrackingConsentSource previous
+                && !ReferenceEquals(previous, this))
+            {
+                previous.InvalidateConsentSnapshots();
+            }
+            InvalidateFirebaseConsent();
+            _firebaseConsentSourceActive = true;
             Integration.RegisterManager(this);
+        }
+
+        protected override void OnDisable()
+        {
+            _firebaseConsentSourceActive = false;
+            InvalidateFirebaseConsent();
+            base.OnDisable();
         }
 
         public virtual void Reset()
         {
+            InvalidateFirebaseConsent();
+            _firebaseConsentSourceActive = true;
             Queue<TrackingEventData> preservedEvents = _pendingEvents;
             _pendingEvents = new Queue<TrackingEventData>();
 
@@ -177,6 +224,8 @@ namespace Com.Scheherazade.Common.Integration.Tracking
 
         public void Shutdown()
         {
+            _firebaseConsentSourceActive = false;
+            InvalidateFirebaseConsent();
             foreach (ITrackingProvider provider in _providers)
             {
                 if (!provider.IsInitialized) continue;
@@ -188,6 +237,7 @@ namespace Com.Scheherazade.Common.Integration.Tracking
 
         public IEnumerator InitializeCoroutine(float timeOut = float.MaxValue)
         {
+            _firebaseConsentSourceActive = true;
             if (!AllowTracking)
             {
                 QuickLog.Warning<TrackingManagerBase<T>>(

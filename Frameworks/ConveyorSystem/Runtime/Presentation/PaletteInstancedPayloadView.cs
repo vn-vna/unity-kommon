@@ -53,11 +53,13 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         private int _lastProceduralFrame = -1;
         private int _submittedFirst;
         private int _submittedCount;
+        private int[] _submittedSourceIndices = Array.Empty<int>();
+        private bool _submittedSubset;
         private bool _submittedProcedural;
         private bool _disposed;
         public int LastDrawCalls { get; private set; }
         public long StagingPayloadBytes => _matrices.LongLength * 64 + _colors.LongLength * 16
-            + _instances.LongLength * ProceduralStride;
+            + _instances.LongLength * ProceduralStride + _submittedSourceIndices.LongLength * sizeof(int);
         /// <summary>True when frames are drawn with one instance-texture draw instead of 511-instance batches.</summary>
         public bool UsesProceduralInstancing => _proceduralMaterial != null;
         /// <summary>
@@ -127,13 +129,15 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
         }
 
         /// <summary>
-        /// Reads back the object-to-world matrix the last <see cref="Render(in ConveyorTransportFrame)"/> submitted for a
-        /// frame index. The single-draw path retains every instance; the batched path retains only its final batch.
+        /// Reads back the last submitted object-to-world matrix for a source frame index.
+        /// The single-draw path retains every instance; the batched path retains only its final batch.
         /// </summary>
         public bool TryGetSubmittedMatrix(int frameIndex, out Matrix4x4 matrix)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(PaletteInstancedPayloadView));
-            int local = frameIndex - _submittedFirst;
+            int local = _submittedSubset
+                ? Array.BinarySearch(_submittedSourceIndices, 0, _submittedCount, frameIndex)
+                : frameIndex - _submittedFirst;
             if (local < 0 || local >= _submittedCount)
             {
                 matrix = default;
@@ -157,34 +161,73 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
 
         /// <summary>Consumes the borrowed frame synchronously; the optional modifier remains caller-owned.</summary>
         public void Render(in ConveyorTransportFrame frame, IConveyorPayloadPoseModifier modifier)
+            => RenderSelection(frame, null, 0, modifier);
+
+        /// <summary>
+        /// Draws the first <paramref name="count"/> strictly increasing source indices. Supply an owned snapshot
+        /// if rendering across publications. The index array is read synchronously and may be reused after return.
+        /// A zero count submits nothing and clears submission readback.
+        /// </summary>
+        public void RenderSubset(in ConveyorTransportFrame frame, int[] indices, int count, IConveyorPayloadPoseModifier modifier)
+            => RenderSelection(frame, indices, count, modifier, subset: true);
+
+        private void RenderSelection(in ConveyorTransportFrame frame, int[] indices, int count,
+            IConveyorPayloadPoseModifier modifier, bool subset = false)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(PaletteInstancedPayloadView));
             LastDrawCalls = 0;
             _submittedFirst = 0;
             _submittedCount = 0;
-            int frameCount = frame.Count;
+            _submittedSubset = false;
+            ConveyorFrameItem[] items = frame.GetItems(out int frameCount);
+            if (subset)
+            {
+                if (count < 0 || count > frameCount || count > (indices?.Length ?? 0))
+                    throw new ArgumentOutOfRangeException(nameof(count));
+                int previous = -1;
+                for (int index = 0; index < count; index++)
+                {
+                    int sourceIndex = indices[index];
+                    if (sourceIndex <= previous || sourceIndex >= frameCount)
+                        throw new ArgumentException("Subset indices must be strictly increasing and within the frame.", nameof(indices));
+                    previous = sourceIndex;
+                }
+            }
+            else count = frameCount;
+            if (count == 0) return;
+
             // The instance texture is read when cameras render, so only the first Render of a frame may use it;
             // a second Render in the same frame uses the copying batched path instead of overwriting the first.
-            if (_proceduralMaterial != null && frameCount > 0 && Time.frameCount != _lastProceduralFrame)
+            bool procedural = _proceduralMaterial != null && Time.frameCount != _lastProceduralFrame;
+            if (subset)
             {
-                RenderProcedural(frame, modifier);
-                return;
+                int retainedCount = procedural ? count : (count - 1) % BatchCapacity + 1;
+                if (_submittedSourceIndices.Length < retainedCount)
+                    Array.Resize(ref _submittedSourceIndices, Mathf.NextPowerOfTwo(retainedCount));
             }
-            ConveyorFrameItem[] items = frame.GetItems(out _);
-            int count = 0;
-            for (int index = 0; index < frameCount; index++)
+            if (procedural) RenderProcedural(items, indices, count, modifier);
+            else
             {
-                ref readonly ConveyorFrameItem item = ref items[index];
-                Vector4 color = ResolveColor(item.Payload.ProfileId);
-                Pose visualPose = ResolvePose(item, modifier, out Vector3 scale);
-                _matrices[count] = Matrix4x4.TRS(visualPose.position, visualPose.rotation, scale);
-                _colors[count++] = color;
-                if (count == BatchCapacity) { Draw(count); count = 0; }
+                int batchCount = 0;
+                for (int index = 0; index < count; index++)
+                {
+                    ref readonly ConveyorFrameItem item = ref items[indices == null ? index : indices[index]];
+                    Vector4 color = ResolveColor(item.Payload.ProfileId);
+                    Pose visualPose = ResolvePose(item, modifier, out Vector3 scale);
+                    _matrices[batchCount] = Matrix4x4.TRS(visualPose.position, visualPose.rotation, scale);
+                    _colors[batchCount++] = color;
+                    if (batchCount == BatchCapacity) { Draw(batchCount); batchCount = 0; }
+                }
+                if (batchCount > 0) Draw(batchCount);
+                _submittedProcedural = false;
+                _submittedCount = batchCount == 0 ? BatchCapacity : batchCount;
+                _submittedFirst = count - _submittedCount;
             }
-            if (count > 0) Draw(count);
-            _submittedProcedural = false;
-            _submittedCount = count == 0 && frameCount > 0 ? BatchCapacity : count;
-            _submittedFirst = frameCount - _submittedCount;
+            if (subset)
+            {
+                Array.Copy(indices, _submittedFirst, _submittedSourceIndices, 0, _submittedCount);
+                _submittedSubset = true;
+            }
         }
 
         public void Dispose()
@@ -197,9 +240,8 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             if (_proceduralMaterial != null) ConveyorObjectLifetime.DestroyOwned(_proceduralMaterial);
         }
 
-        private void RenderProcedural(in ConveyorTransportFrame frame, IConveyorPayloadPoseModifier modifier)
+        private void RenderProcedural(ConveyorFrameItem[] items, int[] indices, int count, IConveyorPayloadPoseModifier modifier)
         {
-            ConveyorFrameItem[] items = frame.GetItems(out int count);
             EnsureProceduralCapacity(count);
             ProceduralInstance[] instances = _instances;
             Vector4[] colorsByProfile = _colorsByProfile;
@@ -212,7 +254,7 @@ namespace Com.Scheherazade.Common.Frameworks.ConveyorSystem
             // Validate and stage everything first: a bad palette entry or pose draws nothing.
             for (int index = 0; index < count; index++)
             {
-                ref readonly ConveyorFrameItem item = ref items[index];
+                ref readonly ConveyorFrameItem item = ref items[indices == null ? index : indices[index]];
                 int profile = item.Payload.ProfileId;
                 Vector4 color = (uint)profile < (uint)colorsByProfile.Length && knownProfiles[profile]
                     ? colorsByProfile[profile] : ResolveColor(profile);

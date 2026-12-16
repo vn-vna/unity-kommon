@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Com.Scheherazade.Common.Logging;
 using Com.Scheherazade.Common.Singleton;
 using UnityEngine;
@@ -13,6 +14,46 @@ namespace Com.Scheherazade.Common.Integration
     {
         public IReadOnlyList<IIntegrationModule> Modules { get; private set; }
         public IReadOnlyDictionary<Type, IIntegrationModule> ModulesByType { get; private set; }
+        /// <summary>Gets the session-owned SDK startup coordinator on Unity's main thread.</summary>
+        public ThirdPartyReadiness ThirdPartyManager
+        {
+            get
+            {
+                if (!thirdPartyAccessEnabled || !Application.isPlaying || !ReferenceEquals(Instance, this))
+                    throw new InvalidOperationException("Firebase startup requires the active IntegrationCentre in Play Mode.");
+
+                var exitToken = Application.exitCancellationToken;
+                exitToken.ThrowIfCancellationRequested();
+                if (thirdPartySessionClosed)
+                    throw new InvalidOperationException("The IntegrationCentre play session has closed.");
+#if UNITY_EDITOR
+                var session = playSession;
+#endif
+                if (thirdPartyManager == null)
+                {
+#if UNITY_EDITOR
+                    var manager = new ThirdPartyManager(
+                        () => !thirdPartySessionClosed && !exitToken.IsCancellationRequested
+                            && ReferenceEquals(session, playSession));
+#else
+                    var manager = new ThirdPartyManager(
+                        () => !thirdPartySessionClosed && !exitToken.IsCancellationRequested);
+#endif
+                    thirdPartyReadiness ??= new ThirdPartyReadiness();
+                    thirdPartyExitRegistration = exitToken.Register(manager.Dispose);
+                    thirdPartyManager = manager;
+                    thirdPartyReadiness.Activate(manager);
+                }
+                return thirdPartyReadiness;
+            }
+        }
+        private static ThirdPartyManager thirdPartyManager;
+        private static ThirdPartyReadiness thirdPartyReadiness;
+        private static CancellationTokenRegistration thirdPartyExitRegistration;
+        private static bool thirdPartyQuitHookRegistered;
+        private static volatile bool thirdPartySessionClosed;
+        private bool thirdPartyAccessEnabled;
+
         /// <summary>The centre completed its module reset pass, not vendor service readiness.</summary>
         public bool IsInitialized
         {
@@ -28,14 +69,27 @@ namespace Com.Scheherazade.Common.Integration
         private bool isInitialized;
 
 #if UNITY_EDITOR
-        private static object playSession = new object();
+        private static volatile object playSession = new object();
         private object initializationSession;
+
+        // Unlike Instance and ThirdPartyManager, this never loads an asset or creates a session owner.
+        public static FirebaseCoreEditorStatus InspectFirebaseCore()
+        {
+            if (!Application.isPlaying) return FirebaseCoreEditorStatus.OutsidePlayMode;
+            if (thirdPartySessionClosed) return FirebaseCoreEditorStatus.SessionClosed;
+            var centre = CachedInstance;
+            if (centre == null || !centre.thirdPartyAccessEnabled) return FirebaseCoreEditorStatus.NoActiveCentre;
+            return thirdPartyManager?.InspectFirebaseCore() ?? FirebaseCoreEditorStatus.NotRequested;
+        }
 
         // With domain reload disabled, the asset can survive Play Mode but its ticker cannot.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void BeginPlaySession()
         {
             playSession = new object();
+            InvalidateThirdPartyAuthority();
+            thirdPartyReadiness = null;
+            thirdPartySessionClosed = false;
         }
 #endif
 
@@ -155,6 +209,37 @@ namespace Com.Scheherazade.Common.Integration
                 }
             }
             IsInitialized = true;
+        }
+
+        protected override void OnEnable()
+        {
+            base.OnEnable();
+            thirdPartyAccessEnabled = true;
+            if (thirdPartyQuitHookRegistered) return;
+            Application.quitting += CloseThirdPartySession;
+            thirdPartyQuitHookRegistered = true;
+        }
+
+        protected override void OnDisable()
+        {
+            thirdPartyAccessEnabled = false;
+            base.OnDisable();
+            var current = CachedInstance;
+            if (current == null || !current.thirdPartyAccessEnabled)
+                InvalidateThirdPartyAuthority();
+        }
+
+        private static void CloseThirdPartySession()
+        {
+            thirdPartySessionClosed = true;
+            InvalidateThirdPartyAuthority();
+        }
+
+        private static void InvalidateThirdPartyAuthority()
+        {
+            thirdPartyReadiness?.Invalidate();
+            thirdPartyManager = null;
+            thirdPartyExitRegistration.Dispose();
         }
 
         public T GetModule<T>() where T : class, IIntegrationModule
