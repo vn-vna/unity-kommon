@@ -305,7 +305,7 @@ Other well-known paths:
 | Module | Automatic | What you must call |
 |---|---|---|
 | IntegrationCentre | `BeforeSceneLoad`, **only if `AutomaticStartup` is true** | Sand on Finger turns it off and calls `IntegrationCentre.Instance.Initialize()` itself; see below. The vendor SDKs then start through the facades (`Tracking.InitializeAsync()`, `Ads.Initialize()`…). |
-| DataSync / KvStore | Director auto-created | `await DataSync.WaitUntilReadyAsync()`. Before using `KvStore.Get/Set`, set a default budget (`KvStore.SetDefaultBudgetAsync`, signature **unverified**). |
+| DataSync / KvStore | Director auto-created | `await DataSync.WaitUntilReadyAsync()`. Before using `KvStore.Get/Set`, call `await KvStore.SetDefaultBudgetAsync("<budget name>")`. |
 | ItemDatabase | `AfterSceneLoad` if the config exists | `await ItemDatabase.InitializationTask` |
 | Achievement | `AfterSceneLoad` (falls back to the local JSON provider) | — |
 | Haptics | **No** | `Haptics.Initialize()` |
@@ -329,86 +329,164 @@ The test `BootstrapGameTests.SavedLevel.cs` asserts `IntegrationCentre.Automatic
 
 ---
 
-## 5. Framework usage reference
+## 5. Framework specifications
 
-All signatures below were read from source. Example ids such as `"coin"` and `"pop"` are placeholders.
+Each framework below is described with the same headings: **Purpose · Assembly & namespace · Public API · Setup · Usage · Editor tooling · Dependencies · Tests**. Signatures were read from source. Example ids such as `"coin"` and `"pop"` are placeholders.
 
-### 5.1 SandEngine: `Com.Scheherazade.Common.Frameworks.SandEngine`
+### 5.1 SandEngine
 
-Cellular sand on a packed `int` grid. Backends are Jobs/Burst, GPU compute, single-thread and a PLA backend. `SandEngine` is a plain C# class.
+**Purpose.** Cellular sand simulation on a packed `int` grid. It supports interchangeable backends: Burst jobs, GPU compute, single-thread, and a PLA (playable-ad) backend.
 
-You implement `ISandEngineSettings`, and optionally `ISandBackendSettings` (`BackendType`, `GpuComputeShader`, `AllowBackendFallback`).
+**Assembly & namespace.**
+- Assembly: `Com.Scheherazade.SandEngine`, with `allowUnsafeCode`.
+- Namespace: `Com.Scheherazade.Common.Frameworks.SandEngine`. The PLA backend and generated kernels are in `.Pla`.
 
-- The GPU backend needs `Frameworks/SandEngine/Runtime/Shaders/SandSimulation.compute`, passed in through the settings. It is not loaded from Resources.
-- WebGL is forced to `SingleThreadBackend`.
-- Rendering, palettes and the LUT stay in **your** code.
+**Public API** (`Frameworks/SandEngine/Runtime/`)
+
+| Type | File | Role |
+|---|---|---|
+| `SandEngine` (plain C# class) | `SandEngine.cs`, `SandEngine.Removal.cs` | Simulation facade; see the method groups below. |
+| `SandCollectionRegion` | `SandEngine.cs` | Region descriptor used by `CollectSandInRegions*`. |
+| `ISandBackend`, `IScheduledSandBackend`, `ISandViewBackend`, `StepParams`, `JobBackend` | `SandBackend.cs` | Backend contracts and the Burst job backend. |
+| `SandBackendFactory.Create(settings, w, h)`, `SandBackendType { Auto, Jobs, Gpu, SingleThread }` | `SandBackendFactory.cs` | Backend selection. |
+| `SingleThreadBackend(width, height)`, `GpuBackend`, `Pla.SandPlaBackend` | | Backend implementations. |
+| `ISandEngineSettings` (required), `ISandSettlingSettings`, `ISandCoherentFallSettings` (optional) | `ISandEngineSettings.cs` | Settings interfaces. Settings are borrowed and read live. |
+| `ISandBackendSettings` | `ISandBackendSettings.cs` | `BackendType`, `GpuComputeShader` (not under `PLA_CREATIVE_BUILD`), `AllowBackendFallback`. |
+| `ElementType { Empty = 0, Sand = 1, Wall = 2 }`, `SandCell`, `SandViewCell` | `SandTypes.cs` | Cell types. `SandCell` provides `Pack(ElementType type, int velocity, int payload)`, `PackColorVariant(int colorIndex, int variant)` and `GetPayload(int cell)`. |
+| `SandRemovalSampleBuffer` | `SandRemovalSample.cs` | Removal samples. |
+| `SandGravityRegion`, `IRegionalSandBackend`, `SandGravityDirection` | | Regional gravity. |
+| Fallback view extraction | `SandViewExtraction.cs` | View extraction for custom backends. |
+
+`SandEngine` method groups:
+- Writing and emitting: `WriteCells`, `TryEmitSand`, `DrawStamp`, `Clear`, `Resize`.
+- Stepping: `Step` or `ScheduleStep` / `CompleteStep`.
+- Collecting: `CollectSand`, `CollectSandInRegions`, `CollectSandInRegionsNearestFirst`, `CollectSandInRegionsRandomized`, `CommitReservedRemovals`.
+- Other: `CountSand`, `RegisterGravityRegion(string ownerId, RectInt bounds, GridCoord direction, int priority = 0)`, `RequestBatchCollapse`, `ViewBuffer`.
+
+**Setup.**
+- No ScriptableObject, component or Resources path is required. Implement `ISandEngineSettings` on any object or asset. Also implement `ISandBackendSettings` if you use the factory.
+- The GPU backend needs `Frameworks/SandEngine/Runtime/Shaders/SandSimulation.compute` (GUID `fe6d791651734544b940bd045e99c65e`), passed in through `ISandBackendSettings.GpuComputeShader`. It is never loaded from Resources.
+- Native WebGL is forced to `SingleThreadBackend`. `PLA_CREATIVE_BUILD` forces `SandPlaBackend`. Under PLA, buffers alias to `SandPlaBuffer<int>` instead of `NativeArray<int>`.
+- Rendering, palettes, the LUT shader and pool accounting belong to the consumer.
+
+**Usage.**
 
 ```csharp
 using Com.Scheherazade.Common.Frameworks.SandEngine;
-using var backend = new SingleThreadBackend(width: 64, height: 128); // or SandBackendFactory.Create(backendSettings, w, h)
-var engine = new SandEngine(backend, mySettings);                    // mySettings : ISandEngineSettings
+using var backend = new SingleThreadBackend(width: 64, height: 128);   // or SandBackendFactory.Create(backendSettings, 64, 128)
+var engine = new SandEngine(backend, mySettings);                      // mySettings : ISandEngineSettings
 int grain = SandCell.Pack(ElementType.Sand, velocity: 0, payload: SandCell.PackColorVariant(2, 3));
-engine.WriteCells(cells);           // or engine.TryEmitSand(index, colorByte)
-engine.ScheduleStep(); engine.CompleteStep();   // or engine.Step()
-if (((ISandViewBackend)backend).RefreshViewBuffer()) { /* upload engine.ViewBuffer */ }
+engine.WriteCells(cells);                    // int[] seed; or engine.TryEmitSand(index, colorByte)
+engine.ScheduleStep(); engine.CompleteStep(); // or engine.Step()
+if (((ISandViewBackend)backend).RefreshViewBuffer()) { /* upload engine.ViewBuffer to your texture */ }
 int taken = engine.CollectSand(cx, cy, radiusCells: 4, matchColorIndex: 2, maxCount: 50);
 ```
 
-Other `SandEngine` calls:
+For a complete example that uses only the public API, see [`IndependentConsumerTests.cs`](Frameworks/SandEngine/Editor/ConsumerTests/IndependentConsumerTests.cs). It includes a full `ISandEngineSettings` implementation.
 
-- `CollectSandInRegions*`, `CommitReservedRemovals`
-- `DrawStamp`, `Clear`, `Resize`, `CountSand`
-- `RegisterGravityRegion(ownerId, RectInt, GridCoord dir, priority)`
-- `RequestBatchCollapse`
+**Editor tooling.**
+- `Tools/SandSim/Sand PLA Backend/Regenerate Kernels` and `Tools/SandSim/Sand PLA Backend/Validate Kernels`, from `Editor/Generation/SandPlaKernelGenerator.cs`.
+- The generator produces `Runtime/SandPlaBackend/Generated/*.g.cs` from `SandAlgorithmCore.cs`, `SandResolutionJobs.cs`, `RegionalSandStepJob.cs` and `SandBatchCollapse.cs`. Never hand-edit the generated files.
 
-Editor menus:
+**Dependencies.**
+- Common, GridSystem (`GridCoord`), `Unity.Collections`, `Unity.Burst`.
+- Disable defines: `SCHEHERAZADE_DISABLE_SAND_ENGINE`. `SCHEHERAZADE_DISABLE_GRID_SYSTEM` also disables it.
 
-- `Tools/SandSim/Sand PLA Backend/Regenerate Kernels`
-- `Tools/SandSim/Sand PLA Backend/Validate Kernels`
+**Tests.**
+- `Com.Scheherazade.SandEngine.EditorTests`: coherent fall, contact slip, frictionless wall, generated kernels, native backend compatibility, view refresh, supported slide, benchmark.
+- `Com.Scheherazade.SandEngine.ConsumerTests`: public API only, no game references.
 
-Never hand-edit `Runtime/SandPlaBackend/Generated/*.g.cs`.
+Further reading: [SandEngine README](Frameworks/SandEngine/README.md), [PLA backend README](Frameworks/SandEngine/Runtime/SandPlaBackend/README.md).
 
-Further reading: [SandEngine README](Frameworks/SandEngine/README.md), [PLA backend README](Frameworks/SandEngine/Runtime/SandPlaBackend/README.md). For a complete consumer example, see [`IndependentConsumerTests.cs`](Frameworks/SandEngine/Editor/ConsumerTests/IndependentConsumerTests.cs).
+### 5.2 ConveyorSystem
 
-### 5.2 ConveyorSystem: `Com.Scheherazade.Common.Frameworks.ConveyorSystem`
+**Purpose.** Closed-loop conveyor transport. It has a headless world, generation-checked payload handles, teleport modules, and pooled or GPU-instanced payload views. There is no physics; transport uses logical lanes.
 
-Closed-loop logical conveyor transport. No physics; generation-checked payload handles, teleport modules, pooled or instanced views.
+**Assembly & namespace.** `Com.Scheherazade.ConveyorSystem` (no assembly references), namespace `Com.Scheherazade.Common.Frameworks.ConveyorSystem`.
 
-**Scene setup:**
-- Add `Conveyor` and `ConveyorManager` components; the manager's `fixedStep` is 1/60 by default.
-- The ScriptableObjects live under `Create > Scheherazade/Conveyor System/…`:
-  - Definition and Configuration
-  - Providers: Logical Transport, Rounded Path, Generated/Rimmed/Prefab Belt Geometry
-  - Views: Instanced, Palette, Pooled
-  - Modules: Teleport
-  - Policies: Blocking, Vaporizing
-- For quick starter assets, use `Tools/Scheherazade/Conveyor System/Create Starter Assets…`.
+**Public API** (`Frameworks/ConveyorSystem/Runtime/`)
 
-**Headless use:**
+| Type | Members |
+|---|---|
+| `ConveyorWorld(int payloadCapacity, int resultCapacity)` (`Core/ConveyorWorld*.cs`) | `CreateConveyor(string id, ConveyorPath path, IConveyorTransportProvider provider, …, channels)`, `TryInsertAt`, `TryReserveIngress`, `CommitIngress`, `CancelIngress`, `TryRemove`, `Tick(double dt, object driver = null)`, `ClaimClock`, `TryDequeueResult`, `DispatchResults`, `Shutdown(ConveyorShutdownDisposition)` |
+| `ConveyorRuntime` (`Core/ConveyorRuntime.cs`) | One conveyor; `.Frame` holds published poses |
+| `ConveyorManager` component (`Components/ConveyorManager.cs`) | Fields `conveyors[]`, `payloadCapacity` (4096), `fixedStep` (1/60), `maximumCatchUpSteps`. Members `World`, `Running`, `ResultPublished`, `Initialize()`, `StepOnce()`, `Configure(...)`, `Shutdown(...)` |
+| `Conveyor` component (`Components/Conveyor.cs`) | Fields `id`, `definition`, `configuration`. Members `Runtime`, `Configure(id, definition, configuration)`, `Initialize(world)`, `Render()` |
+| Contracts (`Contracts/`) | `IConveyorTransportProvider`, `IConveyorPayloadViewProvider`, `IConveyorPayloadView`, `IConveyorModuleFactory`, `IConveyorPathProvider`, `IConveyorGeometryProvider` |
+| Value types (`Contracts/ConveyorTypes.cs`) | `ConveyorPayloadDescriptor(long consumerKey, int profileId = 0)`, `ConveyorPayloadHandle`, `ConveyorResult`, `ConveyorAdmissionStatus`, `ConveyorShutdownDisposition` |
+| Transport | `LogicalLaneTransportProvider(double speed = 1, double slotSpacing = 0.5, …)`, `LogicalPayloadProfile(int id, int footprintSlots)` |
+| Path | `ConveyorDefinitionSnapshot(IReadOnlyList<Vector3> points)` or `(IReadOnlyList<ConveyorSegmentPlacement> segments)`, `RoundedPolylinePathProvider.Bake(snapshot, Matrix4x4)` |
+| Teleport | `TeleportModuleFactory(string destinationId, double entrance, double exit, …)`, `BlockingTransferPolicy` |
+
+**Setup.**
+
+Create the ScriptableObjects from **Create > Scheherazade/Conveyor System/…**:
+
+| Group | Assets |
+|---|---|
+| Core | `Definition`, `Configuration`, `Prefab Segment` |
+| Providers | `Logical Transport`, `Rounded Path`, `Generated Belt Geometry`, `Rimmed Belt Geometry`, `Prefab Segment Geometry` |
+| Views | `Instanced Payloads`, `Palette Grains`, `Pooled Payloads` |
+| Modules and policies | `Modules/Teleport`, `Policies/Blocking`, `Policies/Vaporizing` |
+
+Notes:
+- Shader: `Runtime/Shaders/ConveyorColor.shader` (URP and Built-in passes, per-instance `_BaseColor`). Palette views need an instancing shader that exposes `_BaseColor`.
+- Scene flow: add a `Conveyor` and a `ConveyorManager`, then add the conveyor to `conveyors`. In Play Mode, use `manager.World` and `conveyor.Runtime`.
+- The manager claims the world clock and drives synchronous backends only.
+
+**Usage (headless).**
 
 ```csharp
 var def  = new ConveyorDefinitionSnapshot(new[]{ new Vector3(-3,0,-2), new Vector3(3,0,-2), new Vector3(3,0,2), new Vector3(-3,0,2) });
 ConveyorPath path = new RoundedPolylinePathProvider().Bake(def, Matrix4x4.identity);
 var world = new ConveyorWorld(payloadCapacity: 1024, resultCapacity: 2048);
 ConveyorRuntime a = world.CreateConveyor("a", path, new LogicalLaneTransportProvider(speed: 1.5, slotSpacing: 0.5), channels: 2);
-world.TryInsertAt(a, new ConveyorPayloadDescriptor(consumerKey: 123, profileId: 0), channel: 0, distance: 1, out var handle);
+var status = world.TryInsertAt(a, new ConveyorPayloadDescriptor(consumerKey: 123, profileId: 0), channel: 0, distance: 1, out ConveyorPayloadHandle handle);
 world.Tick(1.0 / 60.0);
-while (world.TryDequeueResult(out ConveyorResult r)) { /* reconcile */ }   // drain every tick: bounded queue back-pressures
+while (world.TryDequeueResult(out ConveyorResult r)) { /* reconcile accounting */ }
 world.Shutdown(ConveyorShutdownDisposition.Discard);
 ```
 
-For destructive producers, reserve first: `TryReserveIngress`, then `CommitIngress` or `CancelIngress`.
+Rules:
+- Drain results every tick, because the result queue is bounded and applies back-pressure.
+- Destructive producers reserve first: `TryReserveIngress`, then `CommitIngress` or `CancelIngress`.
 
-Editor:
+**Editor tooling.**
+- `Tools/Scheherazade/Conveyor System/Create Starter Assets…`
+- `Tools/Scheherazade/Conveyor System/Conveyor Editor` (dockable window)
+- `GameObject/Scheherazade/Conveyor System/Conveyor` and `…/Manager`
+- Custom inspector with Scene View handles and prefab baking (`ConveyorEditor`, `ConveyorEditorBaker`).
 
-- `Tools/Scheherazade/Conveyor System/Conveyor Editor` (a window)
-- `GameObject/Scheherazade/Conveyor System/{Conveyor,Manager}`
+**Dependencies.** Unity engine only. Disable define: `SCHEHERAZADE_DISABLE_CONVEYOR_SYSTEM`. It can be copied on its own.
 
-Docs: [ConveyorSystem README](Frameworks/ConveyorSystem/README.md).
+**Tests.**
+- `Com.Scheherazade.ConveyorSystem.EditorTests`: editor window, manufacturing, mesh alignment, pose modifier.
+- `Com.Scheherazade.ConveyorSystem.ConsumerTests`: frame publisher, indexed swarm, runtime, teleport.
+- `Com.Scheherazade.ConveyorSystem.PlayModeTests`: lifecycle.
 
-### 5.3 ParallelCollectorQueue: `Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue`
+Further reading: [ConveyorSystem README](Frameworks/ConveyorSystem/README.md).
 
-Pure C# model of parallel front-loaded collector boxes: type-matched intake, FIFO reserve, linked pairs, an event queue. **Not thread-safe.**
+### 5.3 ParallelCollectorQueue
+
+**Purpose.** Headless, single-threaded model of parallel front-loaded collector boxes. It covers type-matched intake, a FIFO reserve, linked pairs and an event queue.
+
+**Assembly & namespace.** `Com.Scheherazade.ParallelCollectorQueue` (`noEngineReferences: true`, pure C#), namespace `Com.Scheherazade.Common.Frameworks.ParallelCollectorQueue`.
+
+**Public API.**
+- `ParallelCollectorQueue(IReadOnlyList<CollectorDefinition> definitions, int queueCount = 4, … targetDepth, eventCapacity)`. Passing `eventCapacity: 0` means `max(64, MaximumEventsPerCollection)`.
+  - Collection: `TryCollect(queue, handle, typeId, offeredUnits, out int accepted)`, `TryCollectQueued`.
+  - Lookup: `TryGetFront`, `TryGetCollector`, `GetCollectorAt`, `GetQueuedCollector`, `GetReserveCollector`.
+  - Blocking: `SetQueueBlocked`, `IsQueueBlocked`.
+  - Events: `TryDequeueEvent`, `DispatchEvents`, the event `EventPublished`.
+  - Other: `CreateSimulationCopy`, `TryReorderUncreditedSegment`.
+  - Properties: `IsCompleted`, `RemainingCollectorCount`, `TotalRequiredUnits`, `CollectedUnits`.
+- `CollectorDefinition(int id, int typeId, int requiredUnits, int linkedGroupId = NoLinkedGroup)`.
+- `CollectorHandle`, `CollectorSnapshot`, `CollectorQueueEvent`, `FixedCollectorColumns`.
+- `CollectorCollectionStatus`: `Accepted`, `InvalidQueue`, `InvalidQuantity`, `Empty`, `StaleCollector`, `Blocked`, `TypeMismatch`, `FilledHeld`, `EventBufferFull`.
+
+**Setup.** No assets, components or per-frame pump are needed. Create one instance per run; it has no `Dispose`. A typical configuration is `queueCount: 4, targetDepth: 3`.
+
+**Usage.**
 
 ```csharp
 var q = new ParallelCollectorQueue(new[]{
@@ -419,351 +497,1082 @@ if (q.TryGetFront(0, out CollectorSnapshot front))
 while (q.TryDequeueEvent(out CollectorQueueEvent e)) { /* update views */ }
 ```
 
+Rules:
 - `EventBufferFull` rejects the whole offer. Drain the events and retry.
-- Pick one event model: polling with `TryDequeueEvent`, or `EventPublished` plus `DispatchEvents()`.
+- Choose one event model: polling, or `EventPublished` together with `DispatchEvents()`.
+- The queue is not thread-safe.
 
-Docs: [ParallelCollectorQueue README](Frameworks/ParallelCollectorQueue/README.md).
+**Editor tooling.** None. **Dependencies.** None. Disable define: `SCHEHERAZADE_DISABLE_PARALLEL_COLLECTOR_QUEUE`.
 
-### 5.4 GridSystem: `Com.Scheherazade.Common.Frameworks.GridSystem`
+**Tests.** `…ParallelCollectorQueue.EditorTests` (queue, fixed columns) and `…ParallelCollectorQueue.ConsumerTests`.
 
-Cell grid with placeable occupants and a drag/snap "drifter".
+Further reading: [ParallelCollectorQueue README](Frameworks/ParallelCollectorQueue/README.md).
 
-**Setup:**
-- Put a `GridBoard` component on a GameObject. Give it a `GridConfiguration` asset (`Create > Scheherazade/Grid System/Grid Configuration`).
-- **You must write the provider ScriptableObjects.** Nothing concrete ships. They implement:
-  - `IGridCellFactoryProvider`, `IGridCoordinateProvider`, `IGridPointerProvider`
-  - `IGridFeedbackProvider`, `IGridGameStateProvider`, `IBorderGenerator`
+### 5.4 GridSystem
+
+**Purpose.** A pluggable cell grid. It provides placeable occupants, a drag-and-snap "drifter", and provider interfaces for input, coordinates, cell views and feedback.
+
+**Assembly & namespace.** `Com.Scheherazade.GridSystem`, namespace `Com.Scheherazade.Common.Frameworks.GridSystem`.
+
+**Public API** (`Frameworks/GridSystem/Runtime/`)
+
+| Type | Members |
+|---|---|
+| `GridBoard` component (`Manager/GridBoard.cs`, menu `Scheherazade/Grid System/Grid Board`) | Fields `configuration`, `_cellsPerChunk` (256), `cellRoot`, `autoCreateCellContainer`, `cellContainerName`. Events `MouseDownOnCell`, `MouseDragOnCell`, `MouseUpOnCell`, `AllCellsCreated`, `AllCellsCleared`, `DrifterCreated`, `SnappedCellChanged`, `DrifterAppended`, `DriftingFinished`. Methods `Initialize()`, `InitializeAsync(ct)`, `InitializeCoroutine()`, `Shutdown()`, `Resize(GridCoord, bool[] mapping = null)`, `Tick()`, `PlaceObjectAtPosition(GridCoord, IGridOccupant)`, `CheckObjectPlaceable`, `MoveOccupants`, `RemoveObject`, `AccessCell`, `Clear`, `ResetMap`. Properties `Map`, `Drifter`, `GridSize`, `Coordinates`. |
+| `GridManager` (hidden singleton) | `EnsureCreated()`, `GetGrid(string id)`; ticks boards in `Update` |
+| Map and cells | `GridMap`, `GridCell`, `GridCellFlag`, `GridOccupantFlag`, `GridCoord(int x, int y)`, `DirectionFlag` |
+| `GridConfiguration` (asset, `Scheherazade/Grid System/Grid Configuration`) | `Id`, `AutoConfigure`, `GridSize`, `PoolSize`, `BorderSize`, drifter speed and nudge, provider slots |
+| Occupants | `GridOccupant`, `IGridOccupant`, `PlaceableObject` (asset, `Scheherazade/Grid System/Placeable Object`), `PlaceableObjectGrid` |
+| Drifting | `GridDrifter`, `GridSnappingAdapter`, `IDrifter`, `IGridDrifterModule`, `GridOccupancyDriftModule` |
+
+**Setup.** **You must implement the provider ScriptableObjects.** No concrete providers ship with the framework:
+
+| Interface | Members |
+|---|---|
+| `IGridCellFactoryProvider` | `BindParent`, `AttachCellView`, `DetachCellView`, `RefreshCellView`, `SetCellActive` |
+| `IGridCoordinateProvider` | `CellToWorld`, `WorldToCell`, `TryRaycastGridPlane`, `Flatten`, `Unflatten` |
+| `IGridPointerProvider` | `Ready`, `IsPointerActive`, `IsPointerOverUI`, `GetPointerRay` |
+| `IGridFeedbackProvider` | — |
+| `IGridGameStateProvider` | `IsPaused`, `IsInteractionActive`, `ResolvePressCell` |
+| `IBorderGenerator` | — |
+
+Initialization:
+- A board initializes itself only when `AutoConfigure` is enabled. Otherwise call `Initialize*` yourself.
+- A board without a configuration logs an error and disables itself.
+
+**Usage.**
 
 ```csharp
-GridBoard board = GridManager.EnsureCreated().GetGrid("main");     // GridConfiguration.Id
-if (!autoConfigure) board.Initialize();
-board.PlaceObjectAtPosition(new GridCoord(2, 3), occupant);       // IGridOccupant
-GridCell c = board.AccessCell(2, 3);
+GridBoard board = GridManager.EnsureCreated().GetGrid("main");   // GridConfiguration.Id
+// If the GridConfiguration has AutoConfigure off, initialize manually:
+board.Initialize();
+board.AllCellsCreated += () => { };
+bool placed = board.PlaceObjectAtPosition(new GridCoord(2, 3), occupant);
+GridCell cell = board.AccessCell(2, 3);
 ```
 
-### 5.5 PuzzleLevels: `Com.Scheherazade.Common.Frameworks.PuzzleLevels`
+**Editor tooling.** `GridBoardEditor` (inspector) and `GridBoardSceneDebugger`. **Dependencies.** Common. Disable define: `SCHEHERAZADE_DISABLE_GRID_SYSTEM`; this also disables SandEngine. **Tests.** None.
 
-Level text or bytes loaded through a provider chain, with an LRU cache, preload, overrides and `{customTag}` paths.
+### 5.5 PuzzleLevels
 
-Configure it in **Project Settings > Framework > Puzzle Levels**: providers, catalogs, preload, overrides. Provider assets are under `Create > Scheherazade/Puzzle Levels/Providers/…`. Their path templates use `{id}`, `{0}` and `{customTag}`; an unresolved placeholder throws.
+**Purpose.** Loads level data (text or bytes) through a configurable provider chain. It adds an LRU cache, preloading, overrides, custom path tags and an editor catalog build pipeline.
+
+**Assembly & namespace.** `Com.Scheherazade.PuzzleLevels`, namespaces `Com.Scheherazade.Common.Frameworks.PuzzleLevels` and `.Providers`. `UNITY_ADDRESSABLES` is set automatically when Addressables is installed.
+
+**Public API.**
+- `PuzzleLevel` (static facade):
+  - Initialization: `Initialize(float timeout = 30f)`, `InitializeAsync`, `InitializeTaskAsync`, `InitializeCoroutine`.
+  - Loading: `GetLevelAsync(string levelId, float timeoutSeconds = 30f, CancellationToken)`, which returns `Awaitable<IPuzzleLevelData>`; also `GetLevelTaskAsync`, `GetLevelCoroutine`.
+  - Cache: `TryGetPreloadedLevel`, `Preload(string)`, `ClearCache`, `RefreshCatalogs*`.
+  - Properties: `IsInitialized`, `Status`, `AllowLoadLevels`, `CachedLevelIds`.
+- `PuzzleLevelManager : AsyncResourceManagerBase<PuzzleLevelManager, TextAsset>`, a ScriptableObject singleton:
+  - Tags: `SetCustomTag(s)`, `RemoveCustomTag`, `ClearCustomTags`.
+  - Loading: `GetLevelAsync`, `PreloadLevel(Async)`, `ClearCache`, `RefreshCatalogs`.
+  - Overrides: `GetOverrideRegistry`.
+- `PuzzleLevelId`, implicitly converted from `string`.
+- `IPuzzleLevelData`: `LevelId`, `Type`, `IsLoaded`, `GetText()`, `GetBytes()`, `GetParsed<T>()`, `TryGetParsed<T>(out T, out Exception)`.
+
+**Setup.**
+- Configure the framework in **Project Settings > Framework > Puzzle Levels**, which has catalog, preload and override tabs. The provider chain is the manager's serialized `initialProviders`.
+- Provider assets, under **Create > Scheherazade/Puzzle Levels/…**:
+  - `Providers/{Addressable, Cached (LRU), Downloadable, Reference Table Asset, Reference Table Provider, Resources Folder, Streaming Assets}`
+  - `Preload Configuration`, `Preload Plugins/{Numeric Pattern, Authored Sequence}`, `Override Config`
+- Provider paths, URLs and keys are format strings with `{id}`, `{0}` and `{customTag}`. An unresolved placeholder throws.
+- Runtime lookup:
+  - The manager resolves as `Resources/PuzzleLevelManager`, with an AssetDatabase fallback in the Editor.
+  - The override config resolves as `Resources/PuzzleLevelOverrideConfig` when none is assigned.
+  - The hidden `[PuzzleLevelOverrideRegistry]` is created `BeforeSceneLoad` unless `AllowOverrides` is false or a creative define is set.
+
+**Usage.**
 
 ```csharp
+using Com.Scheherazade.Common.Frameworks.PuzzleLevels;
 await PuzzleLevel.InitializeAsync(timeout: 30f);
 PuzzleLevel.Preload("level_002");
 IPuzzleLevelData data = await PuzzleLevel.GetLevelAsync("level_001");
 string text = data.GetText();
-if (data.TryGetParsed<MyLevel>(out var level, out var err)) { }
+if (data.TryGetParsed<MyLevel>(out var level, out var error)) { /* use level */ }
 ```
 
-Editor:
+**Editor tooling.**
+- Menus: `Tools/Puzzle Levels/Override Injector` and `Tools/Puzzle Levels/Validate Project`.
+- The settings page `Project/Framework/Puzzle Levels`.
+- The catalog pipeline (`Editor/Catalogs/`, `GitCatalogCollector`), with `PuzzleLevelCatalogBuildProcessor : BuildPlayerProcessor` (callback order −1000).
+- A separate validation assembly, `Com.Scheherazade.PuzzleLevels.Editor.Validation`.
 
-- `Tools/Puzzle Levels/Override Injector`
-- `Tools/Puzzle Levels/Validate Project`
-- The catalog build processor runs before player builds (`callbackOrder -1000`).
+**Dependencies.** Common (AsyncResourceLoader, Threading, Logging) and Addressables (optional). Disable define: `SCHEHERAZADE_DISABLE_PUZZLE_LEVELS`.
 
-### 5.6 ItemDatabase: `Com.Scheherazade.Common.ItemDatabase`
+**Tests.** `Com.Scheherazade.PuzzleLevels.EditorTests` covers the catalog pipeline and workspace, settings navigation and presentation, build guard, lifecycle, preload plugins, provider actions and provider safety.
 
-Transactional, persistent inventory: definitions plus tags (Currency, Stackable, Expirable, Armor, Weapon), middleware, idempotent write contexts, persisted through DataSync (key `"item_db"`).
+### 5.6 ItemDatabase
 
-**Setup:**
-- Create the config, items and tags in **Project Settings > Framework > Item Database**.
-- The config lives at `Resources/Integration/Managers/ItemDatabaseConfiguration`.
+**Purpose.** A persistent, transactional inventory. It has item definitions, typed tag data, a commit queue with revision and idempotency write contexts, middleware, an expiry scheduler, and persistence through DataSync.
+
+**Assembly & namespace.** `Com.Scheherazade.ItemDatabase`, namespaces `Com.Scheherazade.Common.ItemDatabase` and `.Middlewares`.
+
+**Public API.**
+
+`ItemDatabase` (static facade):
+
+| Group | Members |
+|---|---|
+| State | `IsEnabled`, `State`, `InitializationTask` |
+| Reads | `GetItem`, `GetTag<T>`, `HasItem`, `HasTag<TTagDef>`, `GetQuantity(string)`, `Count`, `AllItems`, `Query()`, `GetDefinition` |
+| Writes | `AddItemAsync` (overloads: `InventoryItem`, `AddItemRequest`, `AddItemRequest` + `ItemDatabaseWriteContext`), `RemoveItemAsync`, `TryRemoveItemAsync`, `RemoveQuantityAsync`, `SetTagAsync<T>`, `TrySetTagAsync<T>`, `RemoveTagAsync`, `TryRemoveTagAsync`, `ConsumeByItemIdAsync`, `TrySetTagAndAddNewItemAsync`, `ExpireNowAsync` |
+| Exchanges | `PreviewExchange`, `ExecuteExchangeAsync` |
+| Sync | `ReloadAsync`, `ForceSyncAsync` |
+| Idempotency | `CreateWriteContext(string operationId = null)`, `GetOperationResult` |
+
+Other types:
+- `ItemDatabaseDirector : SingletonBehavior` (menu `Scheherazade/Item Database Director`): `ReadyTask`, the event `LifecycleStateChanged`, and the startup interface `IItemDatabaseStartupDefinition`.
+- `ItemDatabaseConfiguration`: `ItemDefinitions[]`, `TagDefinitions[]`, `MiddlewareTypeNames[]`.
+- `ItemDefinition`: `ItemId`, `Description`, `Metadata`, `Tags`.
+- `TagDefinition` (abstract), with built-in tags `CurrencyTag`, `StackableTag` (`StackableData.count`), `ExpirableTag`, `ArmorTag`, `WeaponTag`. Data classes are linked with `[TagData(typeof(...))]` and implement `ITagData`.
+- Requests and results:
+  - `AddItemRequest(itemId, quantity = 1, requestedKey = null, customName = null, createdAtUtc = null, initialTags = null)`
+  - `InventoryExchangeRequest`, `InventoryCost(itemId, quantity)`
+  - `ItemDatabaseWriteContext(storeId, expectedRevision, operationId, issuedAtUtc = null)`
+  - `ItemOperationResult`: `Succeeded`, `IsDurable`, `WasReplay`
+- Middleware: `AutoStackMiddleware`, `ExpirableItemMiddleware`, `ValidationMiddleware`, and interfaces such as `IItemDatabaseBeforeAddMiddleware`.
+
+**Setup.**
+- The configuration asset is required at `Resources/Integration/Managers/ItemDatabaseConfiguration`. **If it is missing, the module is Disabled**: writes do nothing or return "unavailable".
+- Create the configuration, items and tags in **Project Settings > Framework > Item Database**. There is no `CreateAssetMenu` entry for them.
+- `ItemDatabaseDirector.Bootstrap()` runs `AfterSceneLoad` when the configuration exists. It runs earlier if the active scene has one root component implementing `IItemDatabaseStartupDefinition`. Creative defines skip it; under `PLA_CREATIVE_BUILD` it completes as Disabled.
+- Persistence: `ItemDatabaseSyncer` with `DataSyncItemDatabaseTransport`, DataSync key `"item_db"`.
+
+**Usage.**
 
 ```csharp
 using IDB = Com.Scheherazade.Common.ItemDatabase.ItemDatabase;
 await IDB.InitializationTask;
-var ctx = IDB.CreateWriteContext("grant-welcome-1");      // stable op id → safe retry
+if (!IDB.IsEnabled) return;
+var ctx = IDB.CreateWriteContext("grant-welcome-1");      // stable operation id = safe retry/replay
 ItemOperationResult r = await IDB.AddItemAsync(new AddItemRequest("coin", quantity: 100), ctx);
 long coins = IDB.GetQuantity("coin");
 ```
 
-Other calls:
+**Editor tooling.**
+- `Tools/Scheherazade/Item Database/Validate Configuration`. It also runs as a pre-build step.
+- The settings page `Project/Framework/Item Database`, including saved-data debugging.
+- An `ItemDefinition` inspector.
 
-- `RemoveQuantityAsync`, `SetTagAsync<T>`, `ConsumeByItemIdAsync`
-- `PreviewExchange` / `ExecuteExchangeAsync`
-- `Query()`, `ForceSyncAsync`
+**Dependencies.** Common (singletons, DataSync, logging). Disable define: `SCHEHERAZADE_DISABLE_ITEM_DATABASE`; this also disables Economy.
 
-Guard on `IsEnabled` and `State`. Validate with `Tools/Scheherazade/Item Database/Validate Configuration`, which also runs before every build.
+**Tests.**
+- `Com.Scheherazade.ItemDatabase.EditorTests` covers acknowledged storage, conditional tag-and-add, default startup, durable inventory, integrity, key status and local snapshots.
+- `Com.Scheherazade.ItemDatabase.SavedDebug.EditorTests` covers the saved-data debug tooling.
 
-### 5.7 Economy: `Com.Scheherazade.Economy`
+### 5.7 Economy
 
-`Transaction` assets hold costs and rewards over ItemDatabase items; they execute atomically through `ExecuteExchangeAsync`. There are also IAP pack definitions.
+**Purpose.** Data-driven transactions: costs and rewards over ItemDatabase items, executed atomically through `ItemDatabase.ExecuteExchangeAsync`. It also defines in-app purchase packs.
 
-- Asset menus are under `Create > FallAway/Economy/…`: Transaction, TransactionDatabase, In App Purchase Pack, In App Purchase Database.
-- Subclass the abstract `TransactionManagerBase<T>` and put it on a GameObject.
+**Assembly & namespace.** `Com.Scheherazade.Economy`, namespace `Com.Scheherazade.Economy`.
+
+**Public API.**
+
+Assets (all under **Create > FallAway/Economy/…**):
+
+| Asset | Members |
+|---|---|
+| `Transaction` | `TransactionId`, `Name`, `Costs`, `Rewards`. Costs and rewards may come from `TransactionItemListProvider` or `TransactionItemOverrideProvider` assets. |
+| `TransactionDatabase` | `Transactions`, `GetTransactionById`, `FindOne`, `FindMany`, `CheckRegistered` |
+| `InAppPurchasePack` | `packId`, `packName`, `transactions`, `recoveryTransactions`, `allowRecover`, `saleDisplay`; implements `IInAppPurchaseProduct` |
+| `InAppPurchaseDatabase` | `Packs`, `PackMapping` |
+
+Code types:
+- `TransactionItem(ItemDefinition, int)`, with `DateTime` or `TimeSpan` expiry overloads, and `ExpirationMode`.
+- `TransactionManagerBase<T> : SingletonBehavior<T>` (abstract, component menu `Scheherazade/Economy/Transaction Manager`): `CheckTransactionPerformable(Transaction)`, `CheckTransactionsPerformable(IEnumerable<Transaction>)`, `PerformTransactionsAsync(IEnumerable<Transaction>, ItemDatabaseWriteContext, CancellationToken = default)` returning `Task<TransactionResult>`, and the event `TransactionCompleted`.
+- `EconomyTransactionCompiler.Compile(IEnumerable<Transaction>, ItemDatabaseWriteContext)` returns an `InventoryExchangeRequest`. It requires a non-empty `OperationId` and accepts at most 128 transactions.
+- `TransactionResult` (`Operation`, `Success`, `ErrorMessage`) and `InAppPurchaseResult`.
+
+**Setup.**
+1. Create `ItemDefinition`s through ItemDatabase.
+2. Create `Transaction` assets and, if you want registries, the databases.
+3. Subclass `TransactionManagerBase<T>` and put the subclass on a GameObject.
+
+**Usage.**
 
 ```csharp
 class GameTransactions : TransactionManagerBase<GameTransactions> { }
+
 var ctx = Com.Scheherazade.Common.ItemDatabase.ItemDatabase.CreateWriteContext("buy-pack-42");
 if (GameTransactions.Instance.CheckTransactionPerformable(buyTx)) {
     TransactionResult res = await GameTransactions.Instance.PerformTransactionsAsync(new[]{ buyTx }, ctx);
+    if (!res.Success) Debug.LogWarning(res.ErrorMessage);
 }
 ```
 
-### 5.8 Achievement: `Com.Scheherazade.Common.Achievement`
+**Editor tooling.** Only the asset menus. **Dependencies.** Common and ItemDatabase. Disable defines: `SCHEHERAZADE_DISABLE_ECONOMY` and `SCHEHERAZADE_DISABLE_ITEM_DATABASE`.
+
+**Tests.** `Com.Scheherazade.Economy.EditorTests`: transactions and assembly-boundary tests. It reuses the ItemDatabase test harness.
+
+### 5.8 Achievement
+
+**Purpose.** Achievement unlock and progress tracking through a pluggable provider. The default provider stores local JSON.
+
+**Assembly & namespace.** `Com.Scheherazade.Achievement`, namespace `Com.Scheherazade.Common.Achievement`.
+
+**Public API.**
+- `Achievement` (static-style facade): `UnlockAsync(id, ct)`, `IncrementAchievementAsync(id, int steps, ct)`, `GetStateAsync(id, ct)`, `GetAllStatesAsync(ct)`, and the fire-and-forget `Unlock` and `IncrementAchievement`. Every call first awaits `AchievementDirector.ReadyTask`.
+- `AchievementDirector` (`DontDestroyOnLoad`): events `AchievementUnlocked`, `ProgressUpdated`, `Upgraded`, `Error`.
+- `AchievementConfiguration`: `ProviderAsset` / `Provider`, `Achievements[]`.
+- `AchievementDefinition`: `Id`, `DisplayName`, `Description`, `Type` (`OneTime` or `Upgradable`), `MaxSteps`, `IncrementValue`, `TotalTarget`.
+- `AchievementState`: `Id`, `IsUnlocked`, `Progress`, `CurrentStep`, `UnlockedAt`, `LastUpdatedAt`.
+- `IAchievementProvider`: `ProviderId`, `IsAvailable`, `InitializeAsync`, `UnlockAsync`, `IncrementProgressAsync`, `GetStateAsync`, `GetAllStatesAsync`. The default implementation is `LocalAchievementProvider`, which writes JSON under `persistentDataPath`.
+
+**Setup.**
+- The configuration lives at `Resources/Integration/Managers/AchievementConfiguration` and is created in **Project Settings > Framework > Achievements**.
+- The director is created automatically `AfterSceneLoad`. Creative defines skip it. Without a configuration it falls back to `LocalAchievementProvider`, but definitions only come from the configuration.
+
+**Usage.**
 
 ```csharp
+using Com.Scheherazade.Common.Achievement;
 await Achievement.UnlockAsync("first_win");
 await Achievement.IncrementAchievementAsync("collect_100", steps: 5);
 AchievementState s = await Achievement.GetStateAsync("collect_100");
 AchievementDirector.Instance.AchievementUnlocked += (id, state) => { };
 ```
 
-- Define achievements in **Project Settings > Framework > Achievements**.
-- The default provider is `LocalAchievementProvider`, which writes JSON under `persistentDataPath`.
-- Plug in other backends through `IAchievementProvider`.
-- The type has the same name as its namespace. Fully qualify it if it collides.
+The class has the same name as its namespace, so fully qualify it if the name collides.
 
-### 5.9 Integration: `Com.Scheherazade.Common.Integration` (compiled into Common)
+**Editor tooling.** The settings page only. **Dependencies.** Common. Disable define: `SCHEHERAZADE_DISABLE_ACHIEVEMENT`. **Tests.** None.
 
-Areas:
+### 5.9 Integration (ads, IAP, tracking, remote config, review, segmentation, currency)
 
-- Ads (AppLovin MAX)
-- IAP: Unity IAP 5.x, a pseudo provider, the receipt-validation pipeline
-- Tracking (Firebase, Adjust, AppMetrica, templated events)
-- Remote config (Firebase or Mock)
-- In-app review (Google Play or open store)
-- User segmentation
-- Currency conversion
+**Purpose.** A registry of "manager" ScriptableObjects owned by `IntegrationCentre`, with static facades for each vendor domain. Firebase Core readiness is available on demand.
 
-**Setup:**
-- Configure everything in **Project Settings > Integration** and its sub-pages: Ads, Tracking, In-App Purchase, Remote Config, In-App Review, User Segmentation, Third Party Manager.
-- Manager types (`AdsManagerBase<T>`, `TrackingManagerBase<T>`, `InAppPurchaseManagerBase<T>`…) are abstract. **Subclass each one you use and add the asset to `IntegrationCentre.moduleScriptableObjects`.**
-- Provider assets are under `Create > Scheherazade/{Ads Service Providers,In-App Purchase Providers,Tracking Providers,Remote Config Providers,Segmentation Providers,IAP Validation}/…`.
+**Assembly & namespace.**
+- Compiled **into `Com.Scheherazade.Common`** through `Frameworks/Integration/Runtime/Com.Scheherazade.Common.asmref`. The editor code goes into `Com.Scheherazade.Editor` through `Editor/Com.Scheherazade.Common.Editor.asmref`.
+- There is no disable define; each provider compiles out under its own `#if`.
+- Namespaces: `Com.Scheherazade.Common.Integration` plus `.Ads`, `.InAppPurchase` (`.Processing`, `.Validation`), `.RemoteConfig`, `.Tracking`, `.Segmentation`, `.IAR`, `.Converter`.
+
+**Folder map** (`Frameworks/Integration/Runtime/`):
+- `Ads/` and `Ads/ApplovinMax/`
+- `Converter/`, with `FallbackExchange/` and `Fawazahmed0Exchange/`
+- `Facades/`
+- `IAR/` (in-app review)
+- `InAppPurchase/`, with `Processing/`, `PseudoIap/`, `UnityIap/`, `Validation/`
+- `RemoteConfig/` and `RemoteConfig/Firebase/`
+- `Segmentation/`
+- `Tracking/`, with `Adjust/`, `AppMetrica/`, `Firebase/`
+
+Editor code is in `Frameworks/Integration/Editor/` (`Ads`, `InAppPurchase`, `Tracking`, and the test assemblies). Play-mode tests are in `Frameworks/Integration/Tests/PlayMode/`.
+
+**Public API**
+
+| Type | Role |
+|---|---|
+| `IntegrationCentre` (`SingletonScriptableObject`) | `Initialize()`, `AutomaticStartup`, `IsInitialized`, `Modules`, `GetModule<T>()`, `ThirdPartyManager` (`ThirdPartyReadiness`) |
+| `Integration` (static registry) | `AdsManager`, `InAppPurchaseManager`, `RemoteConfigManager`, `TrackingManager`, `InAppReviewManager`, `UserSegmentation`, `CurrencyConverter`, `Status`, `IsReady`, `GetManager<T>()`, `TryGetManager<T>()`, `GetModule<T>()` |
+| `ThirdPartyReadiness` | `EnsureFirebaseCoreAsync()`, shared across the play session; a retryable failure is retried once on a later explicit call |
+| Facades (`Facades/`) | `Ads`, `InAppPurchases`, `Tracking`, `RemoteConfig`, `Segmentation`, `InAppReview`, `Currency`, each with `Initialize` / `InitializeCoroutine` / `InitializeAsync` |
+| Abstract managers (subclass them) | `AdsManagerBase<T>`, `InAppPurchaseManagerBase<T>`, `TrackingManagerBase<T>`, `RemoteConfigManagerBase<T>`, `InAppReviewManagerBase<T>`, `UserSegmentationBase<T>`, `CurrencyConverterBase<T>`. Each is a `SingletonScriptableObject<T>` and an `IIntegrationModule`. |
+| Providers | `ApplovinMaxAdsServiceProvider`, `UnityInAppPurchaseProvider`, `PseudoInAppPurchaseProvider`, `FirebaseTrackingProvider`, `AdjustTrackingProvider`, `AppMetricaTrackingProvider`, `FirebaseRemoteConfigProvider`, `MockRemoteConfigProvider`, `GooglePlayInAppReviewModule`, `OpenStoreInAppReviewModule`, Adjust and cached segmentation providers, `FirebaseUserSegmentationTracker` |
+| IAP processing | `InAppPurchaseProcessingOptions`, `ITransactionProcessingIapProvider.ConfigureTransactionProcessing(options)` |
+| IAP validation | `InAppPurchaseReceiptValidationPipeline` and its steps `SingleProductOrderValidationStep`, `StoreKit2ReceiptValidationStep`, `EditorSimulatedReceiptValidationStep`, `GooglePlayTangleReceiptValidationStepBase` |
+| Handles | `PurchaseHandle`, `PurchaseResult`, `AdsInvocationHandler` (`Observe(...)`) |
+
+Facade calls:
+
+| Facade | Calls |
+|---|---|
+| `Ads` | `ShowRewarded(placement)`, `ShowInterstitial(placement, force)`, `ShowBanner()`, `ShowAppOpen(placement)` |
+| `InAppPurchases` | `BuyProduct(id)`, `BuyProductAsync(id)` → `Task<bool>`, `RestorePurchases()`, `GetProductPrice(id)` |
+| `Tracking` | `TrackAction(name, params (string, object)[])` |
+| `RemoteConfig` | `Get<T>()`, `WaitForConfigAsync` |
+| `InAppReview` | `Request()` |
+| `Currency` | `Convert(from, to, amount)` |
+| `Segmentation` | `WaitForInitializedAsync` |
+
+When no manager is registered:
+- Non-async calls fail safe: they do nothing or return a terminal `Failed` / `Unavailable` handle.
+- `*Async` calls throw `IntegrationModuleNotFoundException`.
+
+**Setup.**
+
+Asset menus (`CreateAssetMenu`):
+
+| Menu path | Creates |
+|---|---|
+| `Scheherazade/Integration/Integration Centre` | `IntegrationCentre` |
+| `Dev Menu/Integration/Ads/Ads Configuration` | Ads configuration |
+| `Scheherazade/Ads Service Providers/Applovin Max` | `ApplovinMaxAdsServiceProvider` |
+| `Scheherazade/In-App Purchase Providers/{Unity IAP, Pseudo Provider}` | IAP providers |
+| `Scheherazade/IAP Validation/Receipt Validation Pipeline`, `…/Steps/{Single Product Order, StoreKit 2 Receipt, Editor Simulated Receipt}` | Validation pipeline and steps |
+| `Scheherazade/Tracking Providers/{Firebase, Adjust, AppMetrica}` | Tracking providers |
+| `Scheherazade/Remote Config Providers/{Firebase, Mock}` | Remote-config providers |
+| `Scheherazade/Segmentation Providers/{Adjust, Cached}`, `Scheherazade/Segmentation Trackers/Firebase` | Segmentation |
+| `Scheherazade/Providers/In-App Review/Open Store` | `OpenStoreInAppReviewModule` |
+
+Wiring:
+- Concrete managers have no asset menu. Subclass the base, create the asset (or let **Project Settings > Integration** create it), and list it in `IntegrationCentre.moduleScriptableObjects`.
+- The Ads provider holds the SDK key, consent setting and ad unit ids. Never log or commit the key.
+- IAP receipt validation:
+  1. Bind the pipeline under **Integration > In-App Purchase > Receipt Validation**. That binding alone does nothing.
+  2. In your derived IAP manager, pass `ReceiptValidationPipeline` into `InAppPurchaseProcessingOptions`.
+  3. Call `ConfigureTransactionProcessing(options)` before the provider initializes.
+- Ads defaults: `ShowInterstitialAdsInterval` is 120 s and the initialization timeout is 30 s. The interval mode is `DeltaTime` or `TimePoint`.
+
+Startup sequence:
+1. `IntegrationCentre.Bootstrap()` runs `BeforeSceneLoad`; creative defines skip it.
+2. It calls `Initialize()` only when `AutomaticStartup` is true. The serialized default is `true`; set it to false when your app owns SDK startup.
+3. `Initialize()` builds `Modules`, registers each module's interfaces with `Integration`, spawns the hidden `[Scheherazade Integration Ticker]` (`DontDestroyOnLoad`), and calls `Reset()` on every module.
+4. It runs once per play session. A failed attempt is not retried in the same session, and the session resets correctly when domain reload is disabled.
+5. Vendor SDKs start only when you call the facade `Initialize*` methods.
+6. Firebase Core starts only through `EnsureFirebaseCoreAsync()`, and only in Play Mode on the active centre.
+
+Vendor gating:
+
+| SDK | Gate |
+|---|---|
+| AppLovin MAX | `APPLOVIN_MAX` |
+| Unity IAP 5.x | `UNITY_PURCHASING`, plus a project-generated `GooglePlayTangle` for Google receipts |
+| Firebase Core | `FIREBASE_APP`, only in the Editor, Android or iOS |
+| Firebase analytics | `FIREBASE_ANALYTICS` |
+| Firebase remote config | `FIREBASE_REMOTE` |
+| Adjust | `TRACKING_ADJUST` (manual) |
+| AppMetrica | `TRACKING_APPMETRICA` |
+| Google in-app review | `GOOGLEPLAY_REVIEW` (manual) |
+
+Every gate also requires `!PLA_CREATIVE_BUILD`, and Firebase gates also exclude `CREATIVE_WEBGL` and `UNITY_LUNA`.
+
+**Usage.**
 
 ```csharp
+using Com.Scheherazade.Common.Integration;
 using Com.Scheherazade.Common.Integration.Ads;
 using Com.Scheherazade.Common.Integration.InAppPurchase;
 using Com.Scheherazade.Common.Integration.Tracking;
 
-IntegrationCentre.Instance.Initialize();     // only if AutomaticStartup == false (Sand on Finger's choice)
+IntegrationCentre.Instance.Initialize();      // only when AutomaticStartup == false; main thread, once per session
 await Tracking.InitializeAsync();
 Ads.Initialize();
 Tracking.TrackAction("level_start", ("level", 3));
-var h = Ads.ShowRewarded("revive");          // h.Observe(s => { if (s.IsTerminal && s.RewardEarned) Grant(); })
+AdsInvocationHandler h = Ads.ShowRewarded("revive");
+h.Observe(s => { if (s.IsTerminal && s.Status == AdsInvocationStatus.Succeeded && s.RewardEarned) Grant(); });
 PurchaseHandle p = InAppPurchases.BuyProduct("coins_small");
+await IntegrationCentre.Instance.ThirdPartyManager.EnsureFirebaseCoreAsync();
 ```
 
-Facade behaviour:
+**Editor tooling.**
+- Project Settings pages: `Project/Integration` and `Project/Integration/{Ads, Tracking, In-App Purchase, Remote Config, In-App Review, User Segmentation, Third Party Manager}`.
+- Related tools: the Dependencies Downloader, the Crashlytics symbol uploader, and the DataSync player-build validation (§7).
 
-- Non-async facade calls fail safe: they no-op or return a `Failed`/`Unavailable` handle when no manager is registered.
-- `*Async` calls throw `IntegrationModuleNotFoundException` in that case.
+**Tests.**
+- `Com.Scheherazade.Integration.ThirdParty.EditorTests`: third-party manager, Firebase remote-config, shared and tracking startup, segmentation consent.
+- `Com.Scheherazade.InAppPurchase.Validation.EditorTests`: purchase handle, receipt pipeline.
+- `Com.Scheherazade.Integration.ThirdParty.PlayModeTests`: centre session.
 
-Receipt validation:
+Further reading: [Ads README](Frameworks/Integration/Runtime/Ads/README.md), [IAP processing README](Frameworks/Integration/Runtime/InAppPurchase/Processing/README.md), [receipt validation README](Frameworks/Integration/Runtime/InAppPurchase/Validation/README.md).
 
-- Bind the pipeline under Integration > In-App Purchase > Receipt Validation.
-- Then the derived IAP manager must pass it into `InAppPurchaseProcessingOptions` and call `ConfigureTransactionProcessing(options)` before provider init.
-- See the [IAP processing](Frameworks/Integration/Runtime/InAppPurchase/Processing/README.md), [receipt validation](Frameworks/Integration/Runtime/InAppPurchase/Validation/README.md) and [Ads](Frameworks/Integration/Runtime/Ads/README.md) READMEs.
+### 5.10 UserInterface (uGUI panels and portable Lua UI host)
 
-Never log or commit SDK keys.
+**Purpose.** This framework has two layers:
+1. A legacy uGUI panel system.
+2. A **portable UI host**: a UI Toolkit prefab driven by interpreter-only Lua (XLua), packaged as a `UIPluginDefinition`. It is loaded from Addressables or a file bundle and mounted by `UIHost`.
 
-### 5.10 UserInterface: `Com.Scheherazade.Common.UserInterface[.Hosting]`
+**Assemblies.**
 
-There are two layers.
+| Assembly | Folder | Namespace | References |
+|---|---|---|---|
+| `Com.Scheherazade.UserInterface` | `Runtime/` | `Com.Scheherazade.Common.UserInterface` | Common, Haptics |
+| `Com.Scheherazade.UserInterface.Hosting` | `Runtime/Hosting/` | `…UserInterface.Hosting` | `XLua.Runtime` |
+| `Com.Scheherazade.UserInterface.Addressables` | `Runtime/Addressables/` | `…UserInterface.Hosting` | Hosting, Addressables, ResourceManager |
+| `…Hosting.Editor`, `…Addressables.Editor` | `Editor/Hosting`, `Editor/Addressables` | `…Hosting.Editor` | |
 
-**Legacy uGUI panels**
-- Types: `UIManagerBase<T>`, `UIPanelBase` with show/hide events, `UIPanelInstance<T>`, `UIHapticButton`.
+Disable define: `SCHEHERAZADE_DISABLE_USER_INTERFACE`. The panel assembly also needs Haptics enabled.
 
-**Portable Lua UI host** (what Sand on Finger uses)
-- A UI Toolkit prefab plus Lua modules, packaged as a `UIPluginDefinition`.
-- It is loaded from Addressables (`UIAddressablePackage`) or a file bundle (`UIPluginPackage`).
-- A `UIHost` mounts it, and `UIToolkitLuaPlugin` (`AdapterId = "toolkit.lua.v1"`) drives it.
+**Public API: panels.**
+- `UIManagerBase<TSelf>`.
+- `UIPanelBase`: requires Canvas, GraphicRaycaster, RectTransform and CanvasGroup. Events `PreShowPanel`, `ShowStarted`, `ShowCompleted`, `PreHidePanel`, `HideStarted`, `HideCompleted`.
+- `UIPanelContentBase`, `UIPanelBackgroundBase`, `[UIPanelInfo(panelId)]`.
+- `UIPanelInstance<T>`: `Show`, `Hide`, `ForceInitialize`, `Release`.
+- `AnimationHandle`.
+- `UIHapticButton` (component menu `UI/UI Haptic Button`, default rhythm `"medium_tap"`).
+
+**Public API: hosting.**
+
+| Type | Members |
+|---|---|
+| `UIPluginRegistry` | `Register(string adapterId, Func<GameObject, IUIPlugin> factory)` |
+| `UIActionRegistry` | `Register(string id, Func<bool> available, Action execute)` |
+| `UIHost(registry, actions)` | `Mount(IUIPluginPackage package, Transform inactiveParent)` (takes ownership of the package), `Show()`, `Tick()`, `Activate(actionId)`, `HandleBack()`, `State` |
+| `UIHostState` | `Empty`, `PackageLoaded`, `Initializing`, `Ready`, `Hidden`, `Failed`, `Disposed` |
+| `UIPluginDefinition` (ScriptableObject) | `Configure(string id, string adapter, GameObject content, string entry, UILuaModule[] sources, string[] screenIds, string[] modalIds, string firstScreen, string root)`, `Validate()`, `CurrentHostApiVersion = 1` |
+| `UIToolkitLuaPlugin` | `AdapterId = "toolkit.lua.v1"`; its Lua API methods are `[Preserve]` |
+| Loading | `UIAddressablePackage.LoadAsync(string address, CancellationToken = default)` → `Awaitable<UIAddressablePackage>`; `UIPluginPackage.LoadAsync(string catalogPath, CancellationToken)` → `Awaitable<UIPluginPackage>`; `UIPluginCatalog` |
+| Other | `UIPluginContext`, `IUIPluginPackage`, `IUIPlugin`, `UINavigation`, `UILuaRuntime` |
+
+**Setup.**
+- Install XLua and its native libraries (§2.3).
+- `UILuaRuntime.ValidateInterpreter` accepts only Lua 5.3 or 5.4 with no JIT; LuaJIT throws `NotSupportedException`.
+- `UIPluginDefinition.Validate()` limits: host API 1, at most 4 MiB of Lua source, 32 modules, 64 windows, an 8 KiB catalog, and a 64 MiB bundle.
+- Mounting rules:
+  - `Mount` may be called only once, and the parent must be **inactive**.
+  - A failed mount sets `State = Failed`.
+  - `Show()` requires the owner to be active.
+  - Call `Tick()` every frame.
+- Addressables delivery (Editor): `UIAddressableRegistration.Register(definition, address, groupName)`, then `EnableStandardPlayerBuild()` and `BuildContent()` before you build the player.
+- File-bundle delivery: `UIPluginBundleBuilder.Build(definition, bundleFile, outputFolder, BuildTarget)` returns a `UIPluginCatalog`. Load it with `UIPluginPackage.LoadAsync(catalogPath, token)`.
+- Settings are stored in `ProjectSettings/PortableUISettings.json`; the default output root is `../artifacts/portable-ui-builds`.
+
+**Usage.**
 
 ```csharp
 using Com.Scheherazade.Common.UserInterface.Hosting;
 var registry = new UIPluginRegistry();
 registry.Register(UIToolkitLuaPlugin.AdapterId, go => new UIToolkitLuaPlugin(go));
 var actions = new UIActionRegistry();
-actions.Register("game.play", () => canPlay, OnPlay);            // (id, Func<bool> available, Action execute)
-var package = await UIAddressablePackage.LoadAsync("ui/main");   // Mount transfers ownership of the package
+actions.Register("game.play", () => canPlay, OnPlay);
+var package = await UIAddressablePackage.LoadAsync("ui/main");
 var host = new UIHost(registry, actions);
-host.Mount(package, inactiveOwner.transform);                    // parent must be INACTIVE
+host.Mount(package, inactiveOwner.transform);   // host now owns the package
 inactiveOwner.SetActive(true);
 host.Show();
-// every frame: host.Tick();   input: host.Activate("game.play");   back: host.HandleBack();
+// each frame: host.Tick();  input: host.Activate("game.play");  back: host.HandleBack();
 ```
 
-**Authoring (Editor):**
+Reference consumer files in Sand on Finger:
+- `Assets/__Project/Scripts/Runtime/UserInterface/SandGameUi.cs` (runtime)
+- `Assets/__Project/Scripts/Editor/UserInterface/SandLoadingUiBuilder.cs` (authoring)
+
+**Editor tooling.**
+- The settings page `Project/Portable UI`.
+- Builder APIs: `UIPluginBundleBuilder`, `UIAddressableRegistration`, `PortableUiPackageActions` (`RegisterDefaultPackage`, `DefaultProfile`).
+
+**Tests.** `Com.Scheherazade.UserInterface.Hosting.EditorTests` covers the host, Lua runtime, navigation, catalog, settings and settings view.
+
+### 5.11 Haptics
+
+**Purpose.** Platform haptics with timeline rhythms, using per-platform providers and a fire-and-forget facade.
+
+**Assembly & namespace.** `Com.Scheherazade.Haptics`, namespace `Com.Scheherazade.Common.Haptics`.
+
+**Public API.**
+- `Haptics` (static-style facade):
+  - Initialization: `Initialize()`, `InitializeAsync`, `InitializeTaskAsync`, `InitializeCoroutine`.
+  - State: `Enabled` (setting it to false stops all haptics), `IntensityScale`, `IsReady`.
+  - Playback: `PlayRhythm(string rhythmId, float intensityScale = 1f)`, `PlayRhythm(HapticRhythm, float = 1f)`, `Stop(handle)`, `Pause(handle)`, `Resume(handle)`, `StopAll()`.
+  - One-shot cues: `Cue(HapticWaveformType, intensity, durationSeconds)`, `Supports(HapticWaveformType)`.
+- `HapticWaveformType`: `LightImpact`, `MediumImpact`, `HeavyImpact`, `NotificationSuccess`, `NotificationWarning`, `NotificationError`, `SelectionTick`, `VibrationBurst`, `Custom`, `VibrationPulse`.
+- `HapticManager : SingletonBehavior`: `TryCreateIfConfigured()`, `IsAvailable`, events `RhythmStarted`, `RhythmStopped`, `Error`.
+- `HapticConfiguration`, loaded from `Resources/Integration/Managers/HapticConfiguration`: `AndroidProviderAsset`, `IosProviderAsset`, `Rhythms`, `Provider`, `Find(rhythmId)`.
+- Rhythm data: `HapticRhythm`, `HapticKeyframe`, `HapticRhythmTemplate(s)`, `HapticHandle`, `HapticTimelineRunner`.
+- Providers: `IHapticProvider`, `AndroidHapticProvider`, `IosHapticProvider`, `NullHapticProvider`.
+
+**Setup.**
+- Use **Project Settings > Framework > Haptics**. It creates the configuration, the providers (under `Assets/Resources/Integration/Haptics/Providers`), the rhythms, and an androidlib with the `VIBRATE` permission.
+- Provider asset menus: `Scheherazade/Haptics/{Android, iOS, Null} Haptic Provider`.
+- **Startup is explicit.** `Haptics.Initialize()` spawns the hidden `[Scheherazade Haptic Manager]` only if the configuration exists; otherwise it returns false.
+- Native code: Android `HapticEngine.java` (through `AndroidJavaClass`), iOS `HapticBridge.mm` (through `DllImport("__Internal")`).
+
+**Usage.**
 
 ```csharp
-definition.Configure(id, UIToolkitLuaPlugin.AdapterId, prefab, entryModule,
-                     UILuaModule[] sources, screenIds, modalIds, firstScreen, root);
+using Com.Scheherazade.Common.Haptics;
+if (Haptics.Initialize() && HapticManager.Instance?.IsAvailable == true) {
+    HapticHandle h = Haptics.PlayRhythm("medium_tap");
+    Haptics.Cue(HapticWaveformType.SelectionTick, 0.8f, 0.05f);
+}
+Haptics.Enabled = false;
 ```
 
-- Then call `UIAddressableRegistration.Register(definition, address, group)`, then `EnableStandardPlayerBuild()` / `BuildContent()`.
-- Or build a file bundle with `UIPluginBundleBuilder.Build(definition, bundleFile, outputFolder, target)`.
-- Limits (`UIPluginDefinition.Validate`): host API v1, at most 4 MiB of Lua, 32 modules, 64 windows, an 8 KiB catalog and a 64 MiB bundle.
-- Settings: **Project Settings > Portable UI** (`ProjectSettings/PortableUISettings.json`).
-- Reference implementation: `Assets/__Project/Scripts/Runtime/UserInterface/SandGameUi.cs`, plus `Scripts/Editor/UserInterface/SandLoadingUiBuilder.cs`.
+**Editor tooling.** The settings page, keyframe and timeline property drawers, and an `[InitializeOnLoad]` configuration sanity checker. **Dependencies.** Common. Disable define: `SCHEHERAZADE_DISABLE_HAPTICS`; this also disables the UserInterface panels. **Tests.** None.
 
-### 5.11 Haptics: `Com.Scheherazade.Common.Haptics`
+### 5.12 Sound
 
-Setup is in **Project Settings > Framework > Haptics**. It creates `HapticConfiguration`, the Android/iOS/Null providers, the rhythms, and the VIBRATE androidlib.
+**Purpose.** SFX and BGM playback with buses, volume, mute and handles, through pluggable player providers.
+
+**Assembly & namespace.** `Com.Scheherazade.Sound`, namespace `Com.Scheherazade.Common.Sound`. **The facade class is named `Sounds`.**
+
+**Public API.**
+- `Sounds`:
+  - Initialization: `Initialize`, `InitializeAsync`, `InitializeTaskAsync`, `InitializeCoroutine`.
+  - Playback: `PlaySfx(id, volumeScale)`, `PlaySfx(SoundDefinition, …)`, `PlayBgm(id | SoundDefinition)`, `Stop`, `Pause`, `Resume`, `StopAll`, `StopBgm`.
+  - Volume: `SetSfxVolume`, `SetBgmVolume`, `Mute(bool)`, `ToggleMute()`.
+- `SoundManager : SingletonBehavior`: `TryCreateIfConfigured()`, `SfxVolume`, `BgmVolume`, `Muted`, events `SoundPlayed`, `SoundStopped`, `BgmChanged`, `VolumeChanged`.
+- Data: `SoundConfiguration` (with `SfxProviderAsset` and `BgmProviderAsset`), `SoundDefinition` (keyed by `Id`), `SoundDefinitionRef` (an inspector field with `Play`, `Stop`, `Pause`, `Resume`), `SoundHandle`, `SoundBusType`.
+- Providers: `ISoundPlayerProvider`, `SimpleSoundPlayerProvider`, `PooledSoundPlayerProvider`, `AudioSourcePlayerPool`, `PooledAudioPlayer`.
+
+**Setup.**
+- The configuration lives at `Resources/Integration/Managers/SoundConfiguration` and is created in **Project Settings > Framework > Sounds**. `SoundDefinition`s are stored as sub-assets of the configuration.
+- Provider menus: `Scheherazade/Sound/{Simple, Pooled} Sound Player Provider`.
+- Call `Sounds.Initialize()` explicitly. Other calls try to initialize lazily and log a failure.
+
+**Usage.**
 
 ```csharp
-Haptics.Initialize();                               // explicit; false if no config
-HapticHandle h = Haptics.PlayRhythm("medium_tap");  // rhythm id from config
-Haptics.Cue(waveformType, intensity: 0.8f, durationSeconds: 0.05f);
-Haptics.Enabled = false;                            // also stops all
-```
-
-Guard native use as Sand on Finger does: `HapticManager.Instance?.IsAvailable == true`.
-
-### 5.12 Sound: `Com.Scheherazade.Common.Sound` (facade class `Sounds`)
-
-Setup is in **Project Settings > Framework > Sounds**. `SoundDefinition` entries are sub-assets of `SoundConfiguration`. Simple and pooled player providers are available.
-
-```csharp
+using Com.Scheherazade.Common.Sound;
 Sounds.Initialize();
 SoundHandle sfx = Sounds.PlaySfx("pop", 0.8f);
-Sounds.PlayBgm("menu_theme"); Sounds.SetBgmVolume(0.5f); Sounds.ToggleMute();
+Sounds.PlayBgm("menu_theme");
+Sounds.SetBgmVolume(0.5f);
+Sounds.ToggleMute();
 ```
 
-Inspector-friendly references use `SoundDefinitionRef.Play()`.
+**Editor tooling.** The settings page and a `SoundDefinitionRef` drawer. **Dependencies.** Common. Disable define: `SCHEHERAZADE_DISABLE_SOUND`. **Tests.** None.
 
-### 5.13 UserIdentity: `Com.Scheherazade.Common.UserIdentity`
+### 5.13 UserIdentity
+
+**Purpose.** A canonical local user profile with linked platform identities: an anonymous layer that is always present, plus Google Play Games and Apple Game Center.
+
+**Assembly & namespace.** `Com.Scheherazade.UserIdentity`, namespace `Com.Scheherazade.Common.UserIdentity`. It references Common, `Google.Play.Games`, `Apple.Core` and `Apple.GameKit`; any of those may be absent.
+
+**Public API.**
+- `Identity` (static facade):
+  - Properties: `Status`, `IsInitialized`, `IsSignedIn`, `CanonicalId`, `DisplayName`, `CurrentUser`.
+  - Methods: `InitializeAsync(ct)`, `SignInAsync(forceUi, ct)`, `SignInAsync(Type providerType, forceUi, ct)`, `SignOutAsync(Type, ct)`, `IsLinkedTo`, `FindLink`, `GetLinkedIdentities`, `GetProviders`.
+  - Coroutine and fire-and-forget variants: `InitializeCoroutine`, `SignInCoroutine`, `SignOutCoroutine`, `SignIn`, `SignOut`.
+- `UserIdentityManager`: events `IdentityChanged`, `StatusChanged`.
+- Other types: `UserIdentityConfiguration` (`AndroidProviders`, `IosProviders`, `DeviceDisplayName = "Player"`, `AutoLinkAuthenticatedOnInit = true`), `UserProfile`, `IdentityLink`, `IIdentityProvider`, `SignInResult` (`Success`, `ProviderType`, `Message`), `UserIdentityException`.
+
+**Setup.**
+- The configuration lives at `Resources/Integration/Managers/UserIdentityConfiguration`.
+- Provider menus: `Scheherazade/User Identity/{Anonymous Provider, Google Service Provider, Apple Game Center Provider}`.
+- The manager is created automatically `AfterSceneLoad` if the configuration exists. You must still call `Identity.InitializeAsync()`.
+- Platform providers compile as stubs unless their define is set: `UNITY_ANDROID && GOOGLE_PLAY_GAMES`, or `UNITY_IOS && APPLE_GAMEKIT`.
+
+**Usage.**
 
 ```csharp
+using Com.Scheherazade.Common.UserIdentity;
 if (await Identity.InitializeAsync()) {
     var results = await Identity.SignInAsync(forceUi: false);
     string id = Identity.CanonicalId;
 }
 ```
 
-- Providers: Anonymous (always present), Google Play Games (`GOOGLE_PLAY_GAMES`), Game Center (`APPLE_GAMEKIT`).
-- Configure them in **Project Settings > Framework > User Identity**.
+**Editor tooling.** The settings page `Project/Framework/User Identity`. Disable define: `SCHEHERAZADE_DISABLE_USER_IDENTITY`. **Tests.** None.
 
-### 5.14 Leaderboard: `Com.Scheherazade.Common.Leaderboard`
+### 5.14 Leaderboard
+
+**Purpose.** Score reporting and leaderboard fetching through a provider (Google Play Games, Game Center, local or null), with support for timeframes and reset cadence.
+
+**Assembly & namespace.** `Com.Scheherazade.Leaderboard`, namespace `Com.Scheherazade.Common.Leaderboard`.
+
+**Public API.**
+- `Leaderboard` (facade):
+  - Async: `ReportScoreAsync(id, score, metadata, mode = Best, ct)`, `FetchLeaderboardAsync(id, index, size, ct, timeframe)`, `FetchLeaderboardAroundPlayerAsync`, `FetchPlayerEntryAsync`.
+  - Callback variants: `ReportScore`, `FetchLeaderboard`, `FetchLeaderboardAroundPlayer`, `FetchPlayerEntry`.
+  - Capabilities: `Supports(LeaderboardProviderFeatures)`, `SupportsTimeframe`.
+  - Until the director is `Ready`, calls throw `LeaderboardNotInitializedException`.
+- `LeaderboardDirector`: `Initialize(timeOut)`, `InitializeAsync(timeOut)` → `Task<bool>`, `InitializeCoroutine`, `Shutdown()`, `Status`, `ActiveProviderFeatures`, events `ScoreReported`, `LeaderboardFetched`, `PlayerEntryFetched`, `ErrorOccurred`.
+- Data: `LeaderboardConfiguration` (`AndroidProvider`, `IosProvider`, `Leaderboards`), `LeaderboardDefinition` (`Id`, `DisplayName`, `Type`, `SortOrder`, `ResetCadence`), `LeaderboardResult`, `LeaderboardEntry`, `LeaderboardScoreSubmissionMode`, `LeaderboardSortingOrder`, `LeaderboardTimeframe`, `LeaderboardType`, `LeaderboardCadence`.
+- Providers: `GoogleServiceLeaderboardProvider`, `GameCenterLeaderboardProvider`, `LocalLeaderboardProvider`, `NullLeaderboardProvider`.
+
+**Setup.**
+- The configuration lives at `Resources/Integration/Managers/LeaderboardConfiguration`. Providers are created by the settings page; they have no asset menu.
+- The director is created automatically `AfterSceneLoad` when a provider exists, but it stays `Uninitialized` until you call `Initialize`.
+
+**Usage.**
 
 ```csharp
+using Com.Scheherazade.Common.Leaderboard;
 await LeaderboardDirector.Instance.InitializeAsync();
-await Leaderboard.ReportScoreAsync("high_score", 1200);       // default mode: Best
+await Leaderboard.ReportScoreAsync("high_score", 1200);
 LeaderboardResult page = await Leaderboard.FetchLeaderboardAsync("high_score", 0, 10);
 ```
 
-- Providers: Google Play Games, Game Center, Local, Null.
-- The facade throws `LeaderboardNotInitializedException` until the director is `Ready`.
+**Editor tooling.** The settings page `Project/Framework/Leaderboards`, plus provider inspectors. Disable define: `SCHEHERAZADE_DISABLE_LEADERBOARD`. **Tests.** None.
 
-### 5.15 ScreenSplash: `Com.Scheherazade.Common.ScreenSplash`
+### 5.15 ScreenSplash
 
-Add a `ScreenSplashManager` component. Create `ScreenSplashRythm` assets via `Create > Scheherazade/Screen Splash/Rythm` (the spelling "Rythm" is in the code). The shader is `Com.Scheherazade/UI/Screen Splash`.
+**Purpose.** A radial splash overlay fixed to the screen, for gameplay events. It draws on its own Canvas so camera motion and the HUD stay stable.
+
+**Assembly & namespace.** `Com.Scheherazade.ScreenSplash`, namespace `Com.Scheherazade.Common.ScreenSplash`.
+
+**Public API.**
+- `ScreenSplashManager` (component menu `Scheherazade/Screen Splash Manager`; not a singleton):
+  - `PlayRythm(ScreenSplashRythm)`, `PlayRythm(rythm, duration)`, `PlayRythm(rythm, duration, loopIntensity)`, `PlayLoopingRythm(rythm)`.
+  - `Stop(handle)`, `StopAll()`, `ActiveSplashCount`.
+- `ScreenSplashHandle` (`IsValid`).
+- `ScreenSplashRythm` (asset menu `Scheherazade/Screen Splash/Rythm`): `SplashType` (Radial), `Duration`, `SplashColor`, `BorderWidth`, `EdgeSoftness`, `SplashReach`, `NoiseScale`, `NoiseSpeed`, `EvaluateIntensity(float)`.
+
+**Setup.**
+- The shader is `Frameworks/ScreenSplash/Runtime/ScreenSplashOverlay.shader` (`Com.Scheherazade/UI/Screen Splash`); assign it to the `splashShader` field.
+- The overlay Canvas uses `sortingOrder` −100 by default.
+- The manager updates on unscaled time and calls `StopAll` when disabled.
+
+**Usage.**
 
 ```csharp
 ScreenSplashHandle h = splash.PlayRythm(hitRythm);
 splash.Stop(h);
 ```
 
-### 5.16 DebugCaller: `Com.Scheherazade.Common.DebugCaller`
+Disable define: `SCHEHERAZADE_DISABLE_SCREEN_SPLASH`. There is no editor assembly and no tests.
 
-Self-bootstrapping. Hold a screen corner for 5 s, or tap 7 times within 5 s, and it sets a persistent debug flag.
+### 5.16 DebugCaller
+
+**Purpose.** A hidden gesture that turns on a persistent debug flag and raises an event. The gesture is either holding a screen corner for 5 s or tapping 7 times within 5 s. The framework also provides an integration status panel and a version-label unlock.
+
+**Assembly & namespace.** `Com.Scheherazade.DebugCaller` (references Common, TMP, uGUI), namespace `Com.Scheherazade.Common.DebugCaller`.
+
+**Public API.**
+- `DebugCaller` (sealed component, menu `Scheherazade/Debug/Debug Caller`):
+  - `static event Action DebuggerRequested`, `static void EnableAndShowDebugger()`.
+  - Tunables: `cornerHoldDuration`, `tapWindowDuration`, `requiredTapCount`, corner sizes, border colour.
+- `DebugCallerOptions`: `DebugEnabled`, `ShowIntegrationStatus()`, `ShowCompactIntegrationStatus()`, `RefreshIntegrationStatus()`, `HideIntegrationStatus()`, `ClearDebugEnabledState()`.
+- `DebugCallerState` (in Common): `IsEnabled`, `Enable()`, `Clear()`, `FormatVersion`, `StateChanged`.
+  - PlayerPrefs key: `"Com.Scheherazade.DebugCaller.Enabled"`.
+  - Version suffix: `" [debug enabled]"`.
+- `VersionDebugUnlock` (menu `Scheherazade/Debug/Version Debug Unlock`), `VersionDebugUnlockGesture`.
+
+**Setup.** It bootstraps itself `AfterSceneLoad` as the hidden `[Scheherazade Debug Caller]`; creative defines skip it. Nothing consumes `DebuggerRequested` by default, so subscribe your own debug UI.
+
+**Usage.**
 
 ```csharp
+using Com.Scheherazade.Common.DebugCaller;
 DebugCaller.DebuggerRequested += OpenMyDebugMenu;
 if (DebugCallerState.IsEnabled) { /* debug-only UI */ }
 ```
 
-### 5.17 DirectCommand: namespace `Com.Scheherazade.Common`
+Disable define: `SCHEHERAZADE_DISABLE_DEBUG_CALLER`. **Tests.** `Com.Scheherazade.DebugCaller.EditorTests` covers the gesture, state, touch geometry and version unlock.
 
-Self-bootstrapping. It polls `persistentDataPath/__dcf__` for command files.
+### 5.17 DirectCommand
 
-- Built-in commands: `ads show …`, `iap buy`, `tracking enabled|filtered on|off`, `admin execute`.
-- Settings page: `Dev Menu/Tools/Direct Command`.
+**Purpose.** A file-polled command channel for devices and the Editor. It watches `Application.persistentDataPath/__dcf__` and runs registered commands.
+
+**Assembly & namespace.** `Com.Scheherazade.DirectCommand`. **The namespace is `Com.Scheherazade.Common`.**
+
+**Public API.**
+- `DirectCmdForwarding` (singleton, `DontDestroyOnLoad`):
+  - `static DirectCmdCommandBuilder RegisterCommand(string name)`.
+  - Events `FileFound`, `FileProcessed`.
+  - Polls every frame, or at `pollInterval` (0.5 s).
+- `DirectCmdCommandBuilder`:
+  - `WithParameter<T>(string longName, string shortName = null, bool required = false, T defaultValue = default)`
+  - `WithSubcommand(string name, Action<DirectCmdCommandBuilder> configure)`
+  - `DisablePositional()`
+  - `OnExecute(Action<DirectCmdContext>)`, or `OnExecute(Action<DirectCmdContext[]>)`
+- `DirectCmdContext`: `CommandName`, `SubcommandPath`, `PositionalCount`, `GetPositional`, `GetParam<T>`, `TryGetParam<T>`.
+- `DirectCmdSettings`: `Exists`, `PollEveryFrame`, `PollInterval`, `EnableAdsCommands`, `EnableIapCommands`, `EnableTrackingCommands`, `EnableTrackingFilterCommands`.
+- Built-in commands (registered `BeforeSceneLoad`):
+  - `ads show banner|interstitial|reward|appopen`
+  - `iap buy`
+  - `tracking enabled on|off` and `tracking filtered on|off`
+  - `admin execute`
+
+**Setup.**
+- It bootstraps itself `BeforeSceneLoad`; `CREATIVE_CORE_GAME` and `PLA_CREATIVE_BUILD` skip it.
+- The settings asset `Assets/Resources/DirectCmdSettings.asset` is optional. Without it, defaults apply.
+
+**Usage.**
 
 ```csharp
+using Com.Scheherazade.Common;
 DirectCmdForwarding.RegisterCommand("level")
-    .OnExecute(ctx => LoadLevel(ctx.GetParam<int>("id", 1)));   // WithParameter/WithSubcommand signatures: see source
+    .WithSubcommand("load", sub => sub
+        .WithParameter<int>("id", "i", required: true)
+        .OnExecute(ctx => LoadLevel(ctx.GetParam<int>("id"))));
 ```
 
+**Editor tooling.** `Dev Menu/Tools/Direct Command` opens `Project/Framework/Direct Command`. Disable define: `SCHEHERAZADE_DISABLE_DIRECT_COMMAND`. **Tests.** None.
+
 ---
 
-## 6. Editor tools (`Com.Scheherazade.Editor`)
+## 6. Runtime module specifications (`Com.Scheherazade.Common`)
 
-| Tool | Where |
+Every module below compiles into `Com.Scheherazade.Common`, which is always on. Component menus are under `Scheherazade/…`.
+
+### 6.1 AC: privacy screen
+- **Namespace:** `Com.Scheherazade.FallAway.AC`.
+- **Type:** `PrivacyScreen`, a sealed singleton component (menu `Scheherazade/Anti Cheat/Privacy Screen`).
+- **Behavior:** covers the app view when it goes to the background.
+  - iOS uses `PrivacyScreenBridge.mm`.
+  - Android uses `com.scheherazade.android.PrivacyCoverManager`; `DISABLE_ANTICHEAT` skips it.
+- **Usage:** add the component to a persistent GameObject. It has no public API.
+
+### 6.2 Alert: native dialog
+- **Namespace:** `Com.Scheherazade.Common.Alert`.
+- **Type:** `NativeDialogue`, with:
+  - `static ShowSimpleAlert(title, message)`
+  - `static ShowAlert(title, message, positiveButton, negativeButton, Action onPositive = null, Action onNegative = null)`
+- **Platforms:** active on Android devices only (`UNITY_ANDROID && !UNITY_EDITOR`).
+
+```csharp
+NativeDialogue.ShowAlert("Quit?", "Exit game?", "Yes", "No", onPositive: () => Application.Quit());
+```
+
+### 6.3 AsyncResourceLoader
+- **Namespace:** `Com.Scheherazade.Common.AsyncResourceLoader`. PuzzleLevels is built on it.
+- **Core type:** `AsyncResourceManagerBase<TSelf, TResource> : SingletonScriptableObject<TSelf>`.
+  - `Status`, `Initialize(float timeout)`, `InitializeCoroutine`.
+  - `LoadResouceAsync(IAsyncResourceId id)` → `ResourceLoadingHandler<TResource>`.
+  - `SetRuntimeProviders`, `ClearRuntimeProviders`, `GetProviderSnapshot`, `Reset`.
+  - The serialized provider chain is `initialProviders`.
+- **Handle:** `ResourceLoadingHandler<T>`: `Resouce`, `LoadingStatus`, `ResourceStatus`, `Progress`, `Exception`, `IsCompleted`, `Cancel(ct)`.
+- **Contracts:** `IAsyncResourceProvider(<T>)`, `IAsyncResourceId`, `IResourceManager`, `IResourceIdResolver<T>`, `ICatalogAwareAsyncResourceProvider`, `IInvalidatableCatalog`.
+- **Configuration:** `AsyncResourceLoadingConfiguration` (`Resources/AsyncResourceLoaderConfiguration`; registered managers), `AsyncResourceProviderGraph`, `CatalogConfig`, `CatalogEntry`, `CatalogData` (uses Newtonsoft).
+- **Attributes:** `[AsyncResourceManagerHost(settingsPath)]`, `[ResourceProvider(displayName, description)]` (with `RequiredDefines`).
+- **Providers:**
+
+| Provider | Notes |
 |---|---|
-| Module on/off | Project Settings > **Framework** |
-| Integration pages | Project Settings > **Integration** (+ sub-pages) |
-| Framework module pages | Project Settings > Framework > {Achievements, Direct Command, Haptics, Item Database, Leaderboards, Puzzle Levels, Sounds, User Identity} |
-| Async Resource Loader, Chrono Director, Data Sync, Loading Manager, Quick Log, No Build, Version Info | Project Settings > **Tools** > … |
-| Portable UI | Project Settings > Portable UI |
-| Custom Hierarchy View | Preferences > Custom Hierarchy View |
-| KV Store editor | `Tools/Scheherazade/KV Store Editor` |
-| DataSync player-build check | `Tools/Scheherazade/DataSync/Validate Configuration For Player Build` (also a pre-build step) |
-| ItemDatabase check | `Tools/Scheherazade/Item Database/Validate Configuration` (also a pre-build step) |
-| Dependencies Downloader (UPM tarballs, `.unitypackage`, Facebook SDK) | `Dev Menu/Tools/Dependencies Downloader`. [README](Editor/DependenciesDownloader/README.md) |
-| NoBuild (scene and define sets, ADB install, toolbar) | `Dev Menu/Tools/NoBuild`; shortcuts Shift+Ctrl+F1..F12 / 1..9. [README](Editor/NoBuild/README.md) |
-| Catalog builder (+ S3 upload) | `Dev Menu/Catalog/Builder` |
-| Crashlytics symbol uploader | `Dev Menu/Tools/Firebase Crashlytics Symbol Uploader` |
-| Keystore helper | `Dev Menu/Tools/Keystore Helper` |
-| ROAP (open an app on a device over ADB) | `Dev Menu/Tools/Remotely Open Android App` |
-| Noise generator | `Dev Menu/Tools/Noise Generator` |
-| PNG stripper | `Dev Menu/Tools/PNG Stripper` |
-| Gradle and save-folder helpers | `Dev Menu/Tools/Clean Gradle Cache`, `Dev Menu/Data/Open Saved Folder`, `Dev Menu/Data/Clear Saved Folder` |
-| Texture adjustment importer (`.texadj`) | `Assets/Create/Scheherazade/Texture Adjustment` |
-| iOS post-build | Automatic (`IosNativeBuildPostprocessor`) |
-| Version info pre/post-build | Automatic (`VersionInfoBuildProcessor`) |
+| `AddressableAsyncResourceProvider<T>` | `UNITY_ADDRESSABLES` |
+| `CachedAsyncResourceProvider<T>` | LRU cache |
+| `DownloadableResourceProvider<T>` | Abstract; `CacheBasePathType`, `CustomDownloadHeader` |
+| `ReferenceTableAsyncResourceProvider<T>` | Abstract; `IAsyncResourceReferenceTable<T>` |
+| `ResourceFolderAsyncResourceProvider<T>` | |
+| `StreamingAssetProvider<T>` | Abstract |
 
-The settings-page UI text is bilingual: English, or Vietnamese when the system UI culture is Vietnamese.
+```csharp
+// class TextureManager : AsyncResourceManagerBase<TextureManager, Texture2D> { }
+TextureManager.Instance.Initialize(30f);
+ResourceLoadingHandler<Texture2D> h = TextureManager.Instance.LoadResouceAsync(id);   // id : IAsyncResourceId
+// await/poll h.IsCompleted, then use h.Resouce
+```
+
+The settings page **Project Settings > Tools > Async Resource Loader** includes a wizard that generates a manager.
+
+### 6.4 AutoBind
+`AutoBindAttribute` and `AutoBindFromFlag` (`GameObject`, `Children`, `Parents`). **This module is a non-functional stub**: the class does not derive from `Attribute`, and its drawer is empty. Do not use it.
+
+### 6.5 Chrono: time
+- **Namespace:** `Com.Scheherazade.Common.Chrono`.
+- **Director:** `ChronoDirector`, a singleton component configured by `ChronoConfiguration` (`Resources/ChronoConfiguration`, asset menu `Scheherazade/Chrono/Chrono Configuration`).
+  - `UtcNow`, `StartTimer(Action, float interval, limit)`, `StartTimeout(Action, float delay)`.
+  - Creative builds skip it.
+- **Interfaces:** `ITimeProvider` (`Epoch`, `Now`, `UtcNow`, `Today`, `UnixTimeMilliseconds`, `UnixTimeSeconds`), `ITimerHandle` (`Counter`, `IsActive`, `Cancel()`), `ISettableTimeProvider`, `ITickableTimeProvider`, `IChronoPersister`.
+- **Time providers:** `SystemTimeProvider`, `MockTimeProvider`, `NtpTimeProvider` (requires `CHRONO_NTP`).
+- **Persisters:** `JsonChronoPersister`, `PlayerPrefsChronoPersister`, `NullChronoPersister`.
+- **Value type:** `SerializableDateTime`.
+
+```csharp
+DateTime now = ChronoDirector.UtcNow;
+ITimerHandle t = ChronoDirector.StartTimer(() => Debug.Log("tick"), 1f, limit: 5);
+ChronoDirector.StartTimeout(() => Debug.Log("done"), 3f);
+t.Cancel();
+```
+
+### 6.6 Cmd: commands, shortcuts, CLI options
+- **Namespace:** `Com.Scheherazade.Common`.
+- **Command queue:** `CommandInfoAttribute`, `CommandStatus`, `IManagedCommand`, `IContextualCommand<TContext>`, `ICommandQueue`, `ICommandManager`, `SimpleCommandQueue` (abstract), `Commander`.
+- **`KeyChoord`** (singleton component): Emacs-style key sequences.
+  - `RegisterShortcut(string id, string pattern, Action action)` and `UnregisterShortcut(id)`.
+  - A pattern is a whitespace-separated sequence of steps. A step is either a single key, or `<mods-key>` with the modifiers `C`/`ctrl`/`control`, `A`/`alt`/`option` and `S`/`shift`.
+  - Named keys: `space`, `tab`, `enter`, `esc`, `backspace`, `delete`, arrow keys, `home`, `end`, `pageup`, `pagedown`.
+  - Settings: `maxSequenceLength` (8), `sequenceStepDelay` (1 s).
+- **`CliStartupOptions`:** `TryGetValue(key, out value)`. Its file guard `#if !NO_CLI_STARTUP_OPTIONSA` is effectively always on.
+
+```csharp
+KeyChoord.RegisterShortcut("debug", "<C-d> b g", () => Debug.Log("debug"));
+if (CliStartupOptions.Instance.TryGetValue("level", out var v)) { }
+```
+
+### 6.7 Compatibility
+Shims for the playable-ad build: `CreativeArray`, `CreativeMath`, `CreativeSingleThreadInterlocked`, `CreativeTasks`, `CreativeRectInt`. **They compile only with `PLA_CREATIVE_BUILD`** (some also need `UNITY_LUNA`).
+
+### 6.8 DataSync: saves and the KV store
+- **Namespace:** `Com.Scheherazade.Common.DataSync`.
+- **Facade:** `static DataSync`:
+  - `WaitUntilReadyAsync`
+  - `SaveAsync<T>(key, data, ct)`, `LoadAsync<T>`, `DeleteAsync`, `ExistsAsync`
+  - `OpenReadStreamAsync`, `WriteStreamAsync`
+  - Fire-and-forget `Save<T>` and `Load<T>`
+- **Director and configuration:** `DataSyncDirector` (component), `DataSyncConfiguration` (`Resources/Integration/Managers/DataSyncConfiguration`).
+- **Conflict plans:** `ConflictResolutionPlan`, `PriorityOrderPlan`, `LastWriteCompletePlan`, `PreferredAdapterPlan`.
+- **Versioning:** `VersionTag`, `VersionMigrator<TOld, TNew>`, `VersionRegistry`, `[CurrentDataVersion]`, `[MigratorVersion]`.
+- **Adapters** (ScriptableObjects):
+
+| Adapter | Gate |
+|---|---|
+| `LocalSaveAdapter` | none |
+| `UnityCloudSaveAdaptor` | `UNITY_CLOUDSAVE` |
+| `GoogleServiceSaveAdapter` | `UNITY_ANDROID && GOOGLE_PLAY_GAMES && GOOGLE_SERVICES_SAVE` |
+
+- **Translators:** `UnityJsonTranslator`; `NewtonsoftJsonTranslator` and `NewtonsoftBsonTranslator` (`NEWTONSOFT_JSON`).
+- **KV store:** `KvStore` (static):
+  - Budgets: `SetDefaultBudgetAsync(string name, ct)`, `SetDefaultBudget(KvBudget)`, `TryGetBudget`.
+  - Values: `Get<T>(key, default)`, `Set<T>`, `Delete`, `Remove`.
+  - `KvBudget` itself offers `SetAsync`, `GetAsync`, `HasKeyAsync`, `DeleteAsync`, `ForceSyncAsync`, `Get`, `Set`, `HasKey`, `Keys`.
+  - **The plain `Get`/`Set` calls throw until a default budget is set.**
+- **Other types:** `SerializableDictionary<K,V>`, and `DataSyncException` with its subclasses.
+- **Editor:** the settings page **Project Settings > Tools > Data Sync**, and the build validator `Tools/Scheherazade/DataSync/Validate Configuration For Player Build`.
+
+```csharp
+await DataSync.WaitUntilReadyAsync();
+await DataSync.SaveAsync("profile", profile);
+Profile p = await DataSync.LoadAsync<Profile>("profile");
+await KvStore.SetDefaultBudgetAsync("settings");
+KvStore.Set("sfx", true);
+bool sfx = KvStore.Get("sfx", false);
+```
+
+### 6.9 EventProxy
+- **Type:** `EventProxy`, a component (menu `Scheherazade/Event Proxy`) that wires publisher events to subscriber methods by reflection.
+- **Attributes:** `[EventPublisher(Type, methodName)]` or `[EventPublisher(eventName)]`, and `[EventSubscriber(eventName)]`.
+- **Methods:** `AddPublisher<T>`, `RemovePublisher<T>`, `AddSubscriber<T>`, `RemoveSubscriber<T>`, `ClearAllPublishers`, `ClearAllSubscribers`, `CollectEventProxyData`, `AttachAllEvents`, `DetatchAllEvents`.
+
+```csharp
+proxy.AddPublisher(publisher); proxy.AddSubscriber(subscriber);
+proxy.CollectEventProxyData(); proxy.AttachAllEvents();
+```
+
+### 6.10 Extensions
+Namespace `Com.Scheherazade.Common.Extensions`. Extension classes:
+
+| Class | Methods |
+|---|---|
+| `CollectionExtensions` | `Access` (2D/3D), `IterateThrough`, `EnumerateWithIndex`, `ZipWith` |
+| `ColorExtensions` | `WithRed`, `WithGreen`, `WithBlue` |
+| `DictionaryExtenstions` | `AddOrUpdate`, `AddIfKeyNotPresent`, `TryAddKey` |
+| `EnumExtensions` | — |
+| `GameObjectUtils` | `FindChild`, `FindComponentInChildren<T>`, `SetActiveGameObjectRecursive`, `SetLayerRecursively` |
+| `ScalarValueExtensions` | — |
+| `StringExtensions` | `ToPascalCase`, `ToCamelCase` |
+| `VectorExtensions`, `VectorSwizzleExtensions` | `WithX`, `WithY`, swizzles, tuple `Deconstruct` |
+| `QuaternionExtensions` | — |
+
+### 6.11 Graph, ImplicitDeps, Lazy, MappedList, MagicBooleanArray
+- **Graph:** `Graph<T>` (`Nodes`, `AddNode(GraphNode<T>)`, `RemoveNode`) and `GraphNode<T>`.
+- **ImplicitDeps:** `[ImplicitlyCalledBy(string methodName)]`, a documentation marker for methods invoked by reflection.
+- **Lazy:** `LazyValue<T>(Func<T> factory)`, with `.Value` and the event `OnValueInitialized`. The value is cached; a null result is evaluated again on the next access.
+- **MappedList:** `MappedList<K,T>(IEnumerable<T> list, Func<T,K> keySelector) : IDictionary<K,T>`.
+- **MagicBooleanArray** (namespace `…Common.MBA`): bit packing into a `long`.
+  - `MagicBooleanArray(int length)`: `Data`, `Clear`, `SetAll`, `FromString`, `FromRawData(long)`.
+  - `TinyGridData(width, height)`: `RawData`, `FromRawData(long, w, h)`.
+
+```csharp
+var tex = new LazyValue<Texture2D>(() => Resources.Load<Texture2D>("x"));
+var byId = new MappedList<string, Item>(items, i => i.Id);
+```
+
+### 6.12 Inspector and Odin
+- **`[ShowInInspector]`** (namespace `…Common.Inspector`): an Odin-free property attribute with `ReadOnly` and `LiveReload`. `Editor/Inspector/ShowInInspectorDrawer` draws it.
+- The editor also adds `[ValueDropDown]` and a `PathController` inspector.
+- **Odin** (`Runtime/Odin/FakeAttributes.cs`):
+  - When `ODIN_INSPECTOR` is not defined, about 29 no-op attributes compile, including `Button`, `BoxGroup`, `FoldoutGroup`, `LabelText`, `ReadOnly`, `ShowIf`, `HideIf` and `Required`.
+  - Their namespace is `Com.Scheherazade.Common.OdinInspector`, or `Sirenix.OdinInspector` with `FAKE_ODIN_NAMESPACE`.
+  - Odin-attributed code therefore compiles without Sirenix.
+
+### 6.13 LegacyInput
+- **Namespace:** `Com.Scheherazade.Common.LegacyInput`.
+- **Component:** `LegacyInputController` (menu `Scheherazade/Legacy Input Controller`): `Enable`, `Disable`, `SwitchMapping(name)`, `EnableMapping`, `DisbaleMapping`, `DiableAllMappings`, `EnableAction(mapping, name)`, `DisableAction`.
+- **Data:** `InputActionMapping` (ScriptableObject), `InputActionDescription`, `InputActionEntry`, `InputActionInfo`.
+- **Handlers:** `[InputActionHandler(mapping, name, ActionState)]` with `ActionState { None, Started, Performed, Canceled }`, and the marker interface `IInputActionListener`.
+
+```csharp
+class Player : MonoBehaviour, IInputActionListener {
+    [InputActionHandler("Gameplay", "Jump", ActionState.Performed)] void OnJump() { }
+}
+```
+
+### 6.14 LoadingManager
+- **Namespace:** `Com.Scheherazade.Common.LoadingManager`.
+- **Component:** `LoadingManager` (singleton, menu `Scheherazade/Loading Manager`).
+  - Events `LoadingTextUpdate`, `LoadingStarted`, `LoadingProgressUpdate`, `LoadingFinished`.
+  - `IsLoading`, `Progress`, `Configuration`, `ActiveGroups`.
+  - `CreateLoading(contextId)`, `StartLoading`, `UpdateTaskProgress(taskId, p)`, `CompleteTask(taskId)`, `StopLoading`, `ManualUpdate`.
+- **Builders:**
+  - `LoadingBuilder`: `WithGroup`, `WithStartListener`, `WithProgressListener`, `WithCompleteListener`, `Start(minimumLoadingTime, onFinished)`.
+  - `LoadingTaskGroupBuilder`: `WithMode`, `WithTask`, `WithCoroutineTask(id, IEnumerator)`, `WithAsyncTask(id, Task)`, `WithDelegateTask`.
+- **Tasks:** `AsyncLoadingTask`, `CoroutineLoadingTask`, `DelegateLoadingTask`, plus `ILoadingTask`, `IProgressReportableTask`, `LoadingExecutionMode`.
+- **Configuration:** `Resources/Integration/Managers/LoadingConfiguration`, from **Project Settings > Tools > Loading Manager**.
+
+```csharp
+LoadingManager.CreateLoading("boot")
+    .WithGroup("core", g => g.WithCoroutineTask("cfg", LoadConfig()).WithAsyncTask("save", DataSync.WaitUntilReadyAsync()))
+    .WithCompleteListener(() => Debug.Log("ready"))
+    .Start(minimumLoadingTime: 1f);
+```
+
+### 6.15 Logging
+- **Namespace:** `Com.Scheherazade.Common.Logging`.
+- **Types:**
+  - `QuickLog` (singleton). Typed methods: `Log<T>`, `Debug<T>`, `Info<T>`, `Warning<T>`, `Error<T>`, `Critical<T>`, each taking a message and optional `params object[]`. Untyped methods: `SLog`, `SDebug`, `SInfo`, `SWarning`, `SError`, `SCritical`.
+  - `LogLevel`.
+  - `LoggingConfiguration` (`Resources/LoggingConfiguration`, from **Project Settings > Tools > Quick Log**).
+- **Stripping:** `NO_LOGGING` removes the method bodies.
+
+```csharp
+QuickLog.Info<MyClass>("Loaded {0} items", count);
+QuickLog.SWarning("careful");
+```
+
+### 6.16 NoiseBaker
+- **Namespace:** `Com.Scheherazade.Common.NoiseBaker`.
+- **Entry points:** `static NoiseBaker`: `Bake(NoiseBakerSettings)` → `Texture2D`, `BakeAsync`, `Sample(settings, u, v)`, `SampleColor`, `BuildSources`, `BuildModule`.
+- **Settings:** `NoiseBakerSettings` (`FractalSettings`, `VoronoiSettings`, `ChannelSettings`), `NoiseBakerPreset` (asset).
+- **Noise sources:** `PerlinNoise`, `SimplexNoise`, `ValueNoise`, `VoronoiNoise`, `FractalNoise`.
+- **Coordinate mappers:** UV, mirror, factory.
+- **Editor:** `Dev Menu/Tools/Noise Generator`.
+
+### 6.17 PathController
+- **Namespace:** `Com.Scheherazade.Common.PathController`.
+- **`PathController`** (component): `waypoints`, `controlObject`, `duration`, `GetPathPositions(resolution)`, `GetPathPositionsNonAllocate`, `AddWaypoint`, `RefreshWaypoints`, `RemoveWaypoint`, `FlattenWaypointsOnPlane(FlattenAxis)`, events `OnWaypointAdded` and `OnWaypointRemoved`.
+- **Waypoints:** `PathControllerWaypoint`, `PathControllerWaypointHandle`, `PathWaypoint`.
+- **`PathFollower`:** `UpdateFollowerManually`, `GoToFollowingPositionImmediately`, `Detach`.
+- **Other components:** `PathFollowingGroup`, and `PathMeshRenderer` (`PathMeshType`, `PlaneType`, `SurroundType`).
+
+```csharp
+Vector3[] points = pathController.GetPathPositions(40);
+```
+
+### 6.18 Singleton
+- **Namespace:** `Com.Scheherazade.Common.Singleton`.
+- **`SingletonBehavior<T>`:** `Instance`, with virtual `Awake`, `OnEnable` and `OnDestroy`.
+- **`SingletonScriptableObject<T>`:** `Instance`, `CachedInstance`, `CreateOrMoveToDesignatedPath()`. It loads from:
+  1. `[SingletonScriptableConfig(ScriptableLoadSource.Resources | StreamingAssets | AssetPath, path)]`
+  2. `Resources/<TypeName>`
+  3. An AssetDatabase search (Editor only)
+- **Lifetime:** `[DontDestroyOnLoad]` and `KeepAliveComponent` (menu `Scheherazade/Common/Dont Destroy On Load`).
+- **Global references:** `[AutoRegisterGlobal(holderType, name)]`, `[GlobalReferenceHolder]`, `GlobalReferenceHelper.GetReference<T>()`.
+
+```csharp
+[SingletonScriptableConfig(ScriptableLoadSource.Resources, "Game/Settings")]
+class GameSettings : SingletonScriptableObject<GameSettings> { }
+var settings = GameSettings.Instance;
+```
+
+### 6.19 Threading
+- **Namespace:** `Com.Scheherazade.Common.Threading`.
+- **`Dispatcher`** (singleton, menu `Scheherazade/Common/Threading/Dispatcher`):
+  - `IsAvailable`, `IsMainThread`.
+  - `Dispatch(Action)`, `Dispatch<T>(Func<T>)`, `DispatchAwaitable`, `TryDispatch`.
+  - `DispatchOnMainThread`, `TryDispatchOnMainThread`, `DispatchDelayedOnMainThread(Action, float)`.
+  - `DispatchActionAsync`, `DispatchCoroutine`, `CreateContext()`.
+- **Handles:** `DispatchHandle(<T>)` (`Status`, `IsFaulted`, `IsQueued`, `IsRunning`, `IsSucceeded`, `Task`, `Awaitable`, `ReportProgress`), `DispatchStatus`, `DispatcherContext(<T>)`.
+- **`RetryableActionInvoker`:**
+  - `Schedule(Action<RetryHandle>, RetryStrategyConfig)`.
+  - `RetryStrategyConfig` fields: `strategy`, `baseInterval`, `maxInterval`, `jitterFactor`, `timeout`.
+  - `RetryHandle`: `Execute`, `Complete(generation)`, `Fail(generation)`, `Cancel`.
+- **Creative builds only:** `CreativeBrowserThread`, `CreativeCompletionSource`, `CreativeFrameTiming`.
+
+```csharp
+Dispatcher.DispatchOnMainThread(() => label.text = "ok");
+Dispatcher.DispatchDelayedOnMainThread(() => Debug.Log("later"), 2f);
+```
+
+### 6.20 VariantController
+- **Namespace:** `Com.Scheherazade.MVOC`.
+- **Types:**
+  - `IObjectVariant<TIndex, TVariant>` (`Controller`, `Index`, `IsDefault`).
+  - `VariantController<TIndex, TVariant> : MonoBehaviour` (abstract): `Variants`, `CurrentVariant`, `ForceUpdateVariant()`, `UpdateVariant()`, and the abstract `EnableCurrentVariant` / `DisableCurrentVariant`.
+
+### 6.21 VersionInfo
+- **Namespace:** `Com.Scheherazade.Common.VIC`.
+- **Components and configuration:** `VersionInfoManager`, `VersionInfoConfiguration`, `VersionInfoCanvas` (menu `Scheherazade/Version Info/Version Info Canvas`).
+- **Interfaces:** `IVersionInfoProvider` (`string GetVersionInfo()`), `IVersionInfoConsumer` (`IsActive`, `Consume(string)`), `IVersionNamePlaceholderProvider`.
+- **Providers:** `ApplicationVersionProvider`, `ResourceTextAssetProvider`, `KeyValuePlaceholderProvider`.
+- **Consumers:** `DefaultCanvasConsumer`, `PrefabVersionInfoConsumer`.
+- **Editor:** **Project Settings > Tools > Version Info**, and the `VersionInfoBuildProcessor` that runs before and after builds.
+
+```csharp
+class MyProvider : ScriptableObject, IVersionInfoProvider { public string GetVersionInfo() => Application.version; }
+```
+
+### 6.22 Root files and empty folders
+- **Root files:**
+  - `DebugCallerState.cs`: the persistent debug flag (§5.16).
+  - `ScheherazadeTypeNameMigration.cs`: type-name migration for serialized data.
+- **Empty folders:** `AnchorVisualizer/`, `LocalSave/` (see `DataSync/Adapters/LocalSaveAdapter`) and `Leaderboard/` (see Frameworks/Leaderboard).
 
 ---
 
-## 7. Test assemblies
+## 7. Editor tool specifications (`Com.Scheherazade.Editor`)
 
-Run these from the Unity Test Runner. Most are constrained by `UNITY_INCLUDE_TESTS`.
+| Folder | Purpose | Entry point |
+|---|---|---|
+| *(root)* | KV store debugging, housekeeping | `Tools/Scheherazade/KV Store Editor`; `Dev Menu/Tools/Clean Gradle Cache`; `Dev Menu/Data/Open Saved Folder`; `Dev Menu/Data/Clear Saved Folder` |
+| AsyncResourceLoader | Settings, manager wizard, catalog builder, S3 uploader | Project Settings > Tools > Async Resource Loader; `Dev Menu/Catalog/Builder` |
+| Build | iOS post-build: adds CoreHaptics, strips bitcode from `LofeltHaptics.framework` | automatic, `[PostProcessBuild(1000)]` |
+| Chrono | Settings, `SerializableDateTime` date-picker drawer | Project Settings > Tools > Chrono Director |
+| CustomHierarchyView | Hierarchy window overlay | Preferences > Custom Hierarchy View |
+| CustomPopupDropdown | Helper: `CustomPopupDropdown.Show(...)`, `ShowLastRect(PopupWindowContent)` | API only |
+| DataSync | Settings, build validator, Google adapter inspector | Project Settings > Tools > Data Sync; `Tools/Scheherazade/DataSync/Validate Configuration For Player Build`; runs before builds |
+| DependenciesDownloader | Installs SDKs from UPM tarballs and Git, queues `.unitypackage` files, Facebook SDK tab | `Dev Menu/Tools/Dependencies Downloader`. Workflow: refresh → queue → review → apply. Manifest edits are batched into one UPM resolve; `.unitypackage` files import one at a time across reloads. Staging: `Temp/DependenciesDownloader/Downloads/`; state: `ProjectSettings/Scheherazade/DependenciesDownloader/`. [README](Editor/DependenciesDownloader/README.md) |
+| FirebaseTools | Crashlytics symbol upload | `Dev Menu/Tools/Firebase Crashlytics Symbol Uploader` |
+| Framework | Module switches (§3.2) and the shared editor infrastructure (`EditorAssetStore`, `SerializedBindingSession`, `EditorStateStore`) | Project Settings > Framework |
+| Inspector | `[ShowInInspector]` drawer, MonoBehaviour editor, `PathController` editor, `[ValueDropDown]` | automatic |
+| KeystoreManager | Android keystore helper | `Dev Menu/Tools/Keystore Helper` |
+| LoadingManager | Settings | Project Settings > Tools > Loading Manager |
+| Logging | Settings | Project Settings > Tools > Quick Log |
+| NoBuild | Build and scene/define-set workbench, ADB installs with `aapt`/bundletool inspection, build preflight, toolbar menu | `Dev Menu/Tools/NoBuild`; Project Settings > Tools > No Build; shortcuts `NoBuild/Switch To Scene Set 1..12` (Shift+Ctrl+F1..F12) and `Switch To Combo 1..9` (Shift+Ctrl+1..9). Custom WebGL builders register with `NoBuildProjectBuilders.Register(id, preview, build)`. Android builds need the classic Android profile to be active. [README](Editor/NoBuild/README.md) |
+| NoiseBaker | Noise texture window | `Dev Menu/Tools/Noise Generator` |
+| ROAP | Opens apps on a device over ADB | `Dev Menu/Tools/Remotely Open Android App` |
+| ScriptGeneration | C# templates for managers, providers, consumers and persisters (`ScriptTemplateGenerator`) | API only |
+| TextureAdjustment | `.texadj` scripted importer | `Assets/Create/Scheherazade/Texture Adjustment` and `… (from Texture)` |
+| TileStripper | PNG strip tool | `Dev Menu/Tools/PNG Stripper` |
+| Toolkit | Shared helpers: `AdbPathResolver`, `ScriptableObjectUtility.FindOrCreateAsset<T>`, `SerializedPropertyExtensions`, `EditorPrefsStore`, `Gui/*` styles and tokens | API only |
+| VersionInfo | Settings, build pre/post processor | Project Settings > Tools > Version Info |
 
-**Edit-mode test assemblies:**
+Empty folders: `Cmd`, `Leaderboard`, `LegacyInputController`, `Prebuild`, `ToolbarModifier`. The `AutoBind` drawer is an empty file.
+
+---
+
+## 8. Native code
+
+| File | Exports | Used by |
+|---|---|---|
+| `Native/Android/com/scheherazade/android/HapticEngine.java` | `isAvailable`, `hasAmplitudeControl`, `cue(ctx, durationMs, amplitude 0–255, waveformType)`, `beginContinuous`, `updateContinuous`, `endContinuous(tokenId)`, `cancelAll` | `AndroidHapticProvider` |
+| `Native/Android/com/scheherazade/android/NativeDialog.java` | `showAlert(title, message, positive, negative, gameObjectName, callbackMethod)`, `showSimpleAlert` | `NativeDialogue` |
+| `Native/Android/com/scheherazade/android/PrivacyCoverManager.java` | `showCover(Activity)`, `removeCover(Activity)` | `PrivacyScreen` |
+| `Native/iOS/HapticBridge.mm` | `haptic_isAvailable`, `haptic_supportsHeavy`, `haptic_supportsContinuous`, `haptic_cue(type, intensity)`, `haptic_beginContinuous`, `haptic_updateContinuous`, `haptic_endContinuous`, `haptic_cancelAll` (UIKit generators + CoreHaptics) | `IosHapticProvider` |
+| `Native/iOS/PrivacyScreenBridge.mm` | `scheherazade_privacy_showCover`, `scheherazade_privacy_removeCover` | `PrivacyScreen` |
+
+---
+
+## 9. Test assemblies
+
+Run them from the Unity Test Runner. Most are constrained by `UNITY_INCLUDE_TESTS`.
 
 | Area | Assemblies |
 |---|---|
-| Core | `Com.Scheherazade.EditorTests` (AsyncResourceLoader), `Com.Scheherazade.DependenciesDownloader.EditorTests`, `Com.Scheherazade.NoBuild.EditorTests`, `Com.Scheherazade.VersionInfo.EditorTests`, `Com.Scheherazade.FrameworkSettings.EditorTests` |
+| Core | `Com.Scheherazade.EditorTests` (AsyncResourceLoader, type-name migration), `Com.Scheherazade.DependenciesDownloader.EditorTests`, `Com.Scheherazade.NoBuild.EditorTests`, `Com.Scheherazade.VersionInfo.EditorTests`, `Com.Scheherazade.FrameworkSettings.EditorTests` |
 | SandEngine | `Com.Scheherazade.SandEngine.EditorTests`, `Com.Scheherazade.SandEngine.ConsumerTests` |
-| ConveyorSystem | `Com.Scheherazade.ConveyorSystem.EditorTests`, `Com.Scheherazade.ConveyorSystem.ConsumerTests` |
+| ConveyorSystem | `Com.Scheherazade.ConveyorSystem.EditorTests`, `Com.Scheherazade.ConveyorSystem.ConsumerTests`, `Com.Scheherazade.ConveyorSystem.PlayModeTests` |
 | ParallelCollectorQueue | `Com.Scheherazade.ParallelCollectorQueue.EditorTests`, `Com.Scheherazade.ParallelCollectorQueue.ConsumerTests` |
 | PuzzleLevels | `Com.Scheherazade.PuzzleLevels.EditorTests` |
 | ItemDatabase | `Com.Scheherazade.ItemDatabase.EditorTests`, `Com.Scheherazade.ItemDatabase.SavedDebug.EditorTests` |
 | Economy | `Com.Scheherazade.Economy.EditorTests` |
 | DebugCaller | `Com.Scheherazade.DebugCaller.EditorTests` |
-| Integration | `Com.Scheherazade.Integration.ThirdParty.EditorTests`, `Com.Scheherazade.InAppPurchase.Validation.EditorTests` |
+| Integration | `Com.Scheherazade.Integration.ThirdParty.EditorTests`, `Com.Scheherazade.InAppPurchase.Validation.EditorTests`, `Com.Scheherazade.Integration.ThirdParty.PlayModeTests` |
 | UserInterface | `Com.Scheherazade.UserInterface.Hosting.EditorTests` |
 
-**Play-mode test assemblies:** `Com.Scheherazade.ConveyorSystem.PlayModeTests` and `Com.Scheherazade.Integration.ThirdParty.PlayModeTests`.
-
-There are no tests for GridSystem, Achievement, Haptics, Sound, UserIdentity, Leaderboard, ScreenSplash or DirectCommand.
+GridSystem, Achievement, Haptics, Sound, UserIdentity, Leaderboard, ScreenSplash and DirectCommand have no tests.
 
 **Acceptance check after integrating:**
-
-1. Open the project and check that the Console shows no compile errors.
-2. In **Project Settings > Framework**, every module you need shows *Compiled*.
-3. Run the ConsumerTests assemblies for the gameplay frameworks you use. These build the frameworks without any game code.
+1. The Console shows no compile errors.
+2. **Project Settings > Framework** lists every module you need as *Compiled*.
+3. The ConsumerTests assemblies for the gameplay frameworks you use pass. They exercise the frameworks with no game code.
 
 ---
 
-## 8. Integration checklist
+## 10. Integration checklist
 
-1. Add the submodule at `Assets/Plugins/Scheherazade`, tracking branch `v3`, and pin `13e1207` (§1).
-2. Add the required packages: Newtonsoft; Collections and Burst if you use SandEngine; Addressables and XLua if you use UserInterface (§2).
-3. Let it compile. In **Project Settings > Framework**, disable the modules you don't need, for **every** build target you ship.
-4. Create the configuration assets through the settings pages (§4). At minimum:
-   - `IntegrationCentre` (decide on `AutomaticStartup`)
-   - `DataSyncConfiguration`, if you persist anything
-   - `ItemDatabaseConfiguration`, if you use inventory or economy
-5. Write a bootstrap that runs once, on the main thread, before gameplay:
-   1. `IntegrationCentre.Instance?.Initialize()`, followed by the vendor facade inits.
-   2. `await DataSync.WaitUntilReadyAsync()`.
+1. Add the submodule at `Assets/Plugins/Scheherazade`, tracking `v3` (§1).
+2. Add the required packages: Newtonsoft always; Collections and Burst for SandEngine; Addressables and XLua for UserInterface (§2).
+3. Let Unity compile. In **Project Settings > Framework**, turn off the modules you don't need, **for every build target**.
+4. Create the configuration assets from the settings pages (§4). At minimum:
+   - `IntegrationCentre`, after deciding the `AutomaticStartup` value.
+   - `DataSyncConfiguration`, if you persist data.
+   - `ItemDatabaseConfiguration`, for inventory or economy.
+5. Write one bootstrap that runs once, on the main thread, before gameplay:
+   1. `IntegrationCentre.Instance?.Initialize()`, then the facade `Initialize*` calls.
+   2. `await DataSync.WaitUntilReadyAsync()`, then `KvStore.SetDefaultBudgetAsync(...)`.
    3. `await ItemDatabase.InitializationTask`.
-   4. `Sounds.Initialize()`, `Haptics.Initialize()`.
+   4. `Sounds.Initialize()` and `Haptics.Initialize()`.
    5. `await PuzzleLevel.InitializeAsync()`.
-   6. Identity or Leaderboard init, if you use them.
-6. Reference the framework asmdefs **by name** from your game asmdefs (see Sand on Finger's `Com.SandOnFinger.Runtime.asmdef` for a full example).
-7. Set the manual defines you need: `TRACKING_ADJUST`, `GOOGLEPLAY_REVIEW`, `APPLE_GAMEKIT`, `GOOGLE_SERVICES_SAVE`, … (§2.5).
-8. Android: VIBRATE permission (Haptics), EDM4U resolve, keystore (`Dev Menu/Tools/Keystore Helper`). iOS: verify CoreHaptics is linked.
-9. Run the test assemblies from §7 that cover what you use.
+   6. `Identity` and `LeaderboardDirector` initialization, if you use them.
+6. Reference the framework asmdefs **by name** from your game asmdefs.
+7. Set the manual defines you need: `TRACKING_ADJUST`, `GOOGLEPLAY_REVIEW`, `APPLE_GAMEKIT`, `GOOGLE_SERVICES_SAVE`, `CHRONO_NTP`… (§2.5).
+8. Platform setup:
+   - Android: the VIBRATE permission, an EDM4U resolve, and a keystore (`Dev Menu/Tools/Keystore Helper`).
+   - iOS: confirm that CoreHaptics is linked.
+9. Run the test assemblies from §9 that cover the modules you use.
 
-## 9. Known gaps and quirks
+## 11. Known quirks and gaps
 
-- These signatures were not read; check the source before use: `AsyncResourceManagerBase.LoadResouceAsync` parameters, `KvStore.SetDefaultBudgetAsync`, the `KeyChoord` shortcut grammar, `DirectCmdCommandBuilder.WithParameter/WithSubcommand`, `HapticWaveformType` members.
-- Misspellings are part of the public API; keep them: `LoadResouceAsync`, `Resouce`, `KeyChoord`, `Rythm`, `DisbaleMapping`, `DetatchAllEvents`.
-- `CliStartupOptions` is guarded by `#if !NO_CLI_STARTUP_OPTIONSA`. The trailing `A` looks like a typo, so that guard is effectively always on.
-- `Runtime/AutoBind` is non-functional.
-- `Editor/Com.Scheherazade.Common.Editor.asmdef` has a dangling GUID reference, `5c49224d…`.
-- The IAP Processing README refers to a `Com.Scheherazade.InAppPurchase.EditorTests` assembly that does not exist at this commit.
-- The [PLA backend README](Frameworks/SandEngine/Runtime/SandPlaBackend/README.md) places the kernel generator at `Editor/SandSim/`. It is actually at `Frameworks/SandEngine/Editor/Generation/SandPlaKernelGenerator.cs`.
+- **Misspelled public names.** Keep them as written: `LoadResouceAsync`, `Resouce`, `KeyChoord`, `Rythm`, `DisbaleMapping`, `DiableAllMappings`, `DetatchAllEvents`, `DictionaryExtenstions`.
+- **Always-on guard.** `CliStartupOptions` is guarded by `#if !NO_CLI_STARTUP_OPTIONSA`, so the guard is effectively always on.
+- **Non-functional module.** `Runtime/AutoBind` does not work (§6.4).
+- **Dangling reference.** `Editor/Com.Scheherazade.Common.Editor.asmdef` references GUID `5c49224d…`, which does not resolve. This is harmless.
+- **Stale README references:**
+  - The IAP processing README names a `Com.Scheherazade.InAppPurchase.EditorTests` assembly that does not exist.
+  - The [PLA backend README](Frameworks/SandEngine/Runtime/SandPlaBackend/README.md) places the kernel generator under `Editor/SandSim/`. It is actually at `Frameworks/SandEngine/Editor/Generation/SandPlaKernelGenerator.cs`.
+- **Unconfirmed placement.** Whether `PuzzleLevelManager` must sit at `Resources/PuzzleLevelManager` in a player build is **(unverified)**. The code falls back to a name-based Resources lookup.
+- **No fresh-project test yet.** This README was written from a source review. Nothing was compiled in a fresh consumer project.
